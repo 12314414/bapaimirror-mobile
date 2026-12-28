@@ -165,7 +165,9 @@
   }
 
   // ---------- SQLite ----------
+  let inTx = 0;
   function persist() {
+    if (inTx) return; // 事务中不能 export，待事务结束后统一落盘
     try { localStorage.setItem('bapaimirror.db', bytesToBase64(db.export())); }
     catch (e) { console.warn('[db] persist failed', e); }
   }
@@ -189,6 +191,31 @@
     db.run(SCHEMA);
     persist();
     await openMediaDb();
+  }
+
+  // ---------- 统一前置校验（生产路径与容错演示共用） ----------
+  const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
+  function assertVideoFile(file) {
+    if (!file) throw new Error('没有选择视频，可重新点击导入');
+    if (file.size > MAX_VIDEO_BYTES) throw new Error('视频超过 250MB，手机存储可能放不下，请先压缩');
+    return true;
+  }
+  function validateMeta(patch) {
+    const errs = [];
+    if (patch.title !== undefined && !String(patch.title).trim()) errs.push('舞曲名称不能为空');
+    if (patch.bpm !== undefined && patch.bpm !== '' && patch.bpm !== null) {
+      const n = Number(patch.bpm);
+      if (!isFinite(n) || n < 40 || n > 300) errs.push('默认 BPM 需在 40–300 之间');
+    }
+    return errs;
+  }
+  function validateSession(s) {
+    const errs = [];
+    const r = Number(s.rounds);
+    if (!isFinite(r) || r < 1 || r > 999) errs.push('练习遍数需为 1–999 的整数');
+    if (s.video_id !== undefined && s.video_id !== null && s.video_id !== 0 &&
+        !one('SELECT id FROM videos WHERE id=?', [s.video_id])) errs.push('所选舞曲不存在');
+    return errs;
   }
 
   // ---------- 视频读取与抽帧 ----------
@@ -295,6 +322,21 @@
     return String(parsed.description).slice(0, 60);
   }
 
+  // AI 失败降级：与拆拍流程共用，保证不中断
+  async function describeBeatWithFallback(imageDataUrl, apiKey, index, forceFail) {
+    try {
+      if (forceFail) throw new Error('AI 接口超时（模拟网络异常）');
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try { return { description: await callVL(imageDataUrl, apiKey), degraded: false }; }
+        catch (e) { if (attempt === 2) throw e; }
+      }
+    } catch (e) {
+      const reason = /超时|timeout/i.test(String(e.message)) ? 'AI 接口超时' : 'AI 调用失败';
+      return { description: `【${reason}，已手动占位】${fallbackDescription(index)}`,
+               degraded: true, error: e.message };
+    }
+  }
+
   function emitProgress(current, total, text) {
     progressListeners.forEach(fn => { try { fn({ current, total, text }); } catch (e) {} });
   }
@@ -348,6 +390,65 @@
     }
     return { totalVideos, totalBeats, hardBeats, masteredBeats, totalSessions, totalRounds,
              streak, thisWeek, lastWeek, lastPractice, byDay, byDay14, byVideo, heatmap };
+  }
+
+  // ---------- 续火花打卡 ----------
+  const SPARK_LEVELS = [
+    { min: 0,  name: '未点燃', en: 'DORMANT', cls: 'lv0' },
+    { min: 1,  name: '火种',   en: 'SPARK',   cls: 'lv1' },
+    { min: 3,  name: '微光',   en: 'GLOW',    cls: 'lv2' },
+    { min: 7,  name: '火花',   en: 'BLAZE',   cls: 'lv3' },
+    { min: 14, name: '炽焰',   en: 'FLARE',   cls: 'lv4' },
+    { min: 30, name: '不灭',   en: 'ETERNAL', cls: 'lv5' }
+  ];
+  const SPARK_MILESTONES = [
+    { days: 3,  name: '连练三天', desc: '火花稳定燃烧' },
+    { days: 7,  name: '一周不熄', desc: '练舞成了节奏' },
+    { days: 14, name: '两周炽焰', desc: '动作开始长进' },
+    { days: 30, name: '月度不灭', desc: '真正成为习惯' },
+    { days: 60, name: '六十天之约', desc: '舞台属于你' }
+  ];
+  function spark() {
+    const dayMap = {};
+    all('SELECT substr(practiced_at,1,10) AS day, SUM(rounds) AS rounds FROM sessions GROUP BY day')
+      .forEach(r => { dayMap[r.day] = r.rounds || 0; });
+    const days = Object.keys(dayMap).sort();
+    const now = new Date();
+    const todayKey = ymd(now);
+    const yesterdayKey = ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+    const tomorrowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const remainingSec = Math.max(0, Math.floor((tomorrowStart - now) / 1000));
+    const cursor = new Date(now);
+    if (!dayMap[ymd(cursor)]) cursor.setDate(cursor.getDate() - 1);
+    let streak = 0;
+    while (dayMap[ymd(cursor)]) { streak++; cursor.setDate(cursor.getDate() - 1); }
+    if (!dayMap[todayKey] && !dayMap[yesterdayKey]) streak = 0;
+    let best = 0, run = 0, prev = null;
+    const ONE_DAY = 86400000;
+    days.forEach(d => {
+      const cur = new Date(d + 'T00:00:00');
+      run = (prev && Math.round((cur - prev) / ONE_DAY) === 1) ? run + 1 : 1;
+      if (run > best) best = run;
+      prev = cur;
+    });
+    let level = SPARK_LEVELS[0];
+    for (const l of SPARK_LEVELS) if (streak >= l.min) level = l;
+    const next = SPARK_LEVELS.find(l => l.min > streak) || null;
+    const recent28 = [];
+    for (let i = 27; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const key = ymd(d);
+      recent28.push({ day: key, rounds: dayMap[key] || 0, today: i === 0, date: d.getDate(), weekday: (d.getDay() + 6) % 7 });
+    }
+    const milestones = SPARK_MILESTONES.map(m => ({ ...m, got: best >= m.days, current: streak >= m.days }));
+    return {
+      todayDone: !!dayMap[todayKey], todayRounds: dayMap[todayKey] || 0,
+      yesterdayDone: !!dayMap[yesterdayKey], streak, bestStreak: best, totalDays: days.length,
+      level, next, milestones, remainingSec,
+      remainingText: `${Math.floor(remainingSec / 3600)} 小时 ${String(Math.floor((remainingSec % 3600) / 60)).padStart(2, '0')} 分`,
+      recent28, dayMap, levels: SPARK_LEVELS,
+      lastPractice: days[days.length - 1] || ''
+    };
   }
 
   // ---------- 搜索 ----------
@@ -485,6 +586,8 @@
       return [...set].slice(0, 24);
     },
     setVideoMeta: (id, patch) => {
+      const errs = validateMeta(patch);
+      if (errs.length) throw new Error(errs.join('；'));
       const fields = [], vals = [];
       ['title', 'tags', 'bpm'].forEach(k => {
         if (patch[k] !== undefined) { fields.push(`${k}=?`); vals.push(patch[k]); }
@@ -511,47 +614,7 @@
       input.oncancel = () => finish(null);
       try { input.click(); } catch (e) { finish(null); }
     }),
-    importVideo: async (file) => {
-      if (!file) throw new Error('没有选择视频');
-      if (file.size > 250 * 1024 * 1024) throw new Error('视频超过 250MB，手机存储可能放不下，请先压缩');
-      const row = runInsertVideo(file);
-      try {
-        await mediaPut(`video/${row.id}`, file);
-        run('UPDATE videos SET file_path=? WHERE id=?', [`video/${row.id}`, row.id]);
-        // 探测时长并抽封面
-        const url = await videoObjectUrl(row.id);
-        let duration = 0;
-        await new Promise((resolve, reject) => {
-          const v = document.getElementById('captureVideo');
-          let settled = false;
-          let timer = null;
-          const cleanup = () => { clearTimeout(timer); v.onloadedmetadata = null; v.onerror = null; };
-          const ok = () => { if (settled) return; settled = true; cleanup(); resolve(); };
-          const fail = (err) => { if (settled) return; settled = true; cleanup(); reject(err); };
-          v.onloadedmetadata = () => { duration = isFinite(v.duration) ? v.duration : 0; ok(); };
-          v.onerror = () => fail(new Error('视频格式无法播放，建议用 MP4(H.264)'));
-          timer = setTimeout(() => {
-            if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 0) {
-              duration = v.duration; ok();
-            } else fail(new Error('视频无法解码，请换一个 MP4(H.264) 文件试试'));
-          }, 6000);
-          v.src = url;
-        });
-        const coverPath = `frames/cover-${row.id}.jpg`;
-        try { await captureFrame(row.id, Math.min(1, duration / 2), coverPath); }
-        catch (e) { /* 封面失败不影响导入 */ }
-        run('UPDATE videos SET duration=?, cover_path=? WHERE id=?', [duration, coverPath, row.id]);
-        return one('SELECT * FROM videos WHERE id=?', [row.id]);
-      } catch (e) {
-        try { if (videoUrlCache[row.id]) { URL.revokeObjectURL(videoUrlCache[row.id]); delete videoUrlCache[row.id]; } } catch (_) {}
-        try { await mediaDel(`video/${row.id}`); } catch (_) {}
-        try { run('DELETE FROM videos WHERE id=?', [row.id]); } catch (_) {}
-        if (e && (e.name === 'QuotaExceededError' || /quota|storage/i.test(String(e.message)))) {
-          throw new Error('手机存储空间不足，无法保存这段视频，请先清理空间或换更短的视频');
-        }
-        throw e;
-      }
-    },
+    importVideo: (file) => importVideoCore(file),
     renameVideo: (id, title) => run('UPDATE videos SET title=? WHERE id=?', [title, id]),
     deleteVideo: async (id) => {
       run('DELETE FROM beats WHERE video_id=?', [id]);
@@ -578,15 +641,10 @@
           const blob = await captureFrame(videoId, (b.start + b.end) / 2, kfPath);
           if (useAI) {
             const dataUrl = await blobToBase64(blob);
-            let lastErr = null;
-            for (let attempt = 1; attempt <= 2; attempt++) {
-              try {
-                emitProgress(i + 1, beats.length, `AI 生成第 ${b.beat_index} 拍动作描述（第 ${attempt} 次）`);
-                desc = await callVL('data:image/jpeg;base64,' + dataUrl, key);
-                source = 'ai'; lastErr = null; break;
-              } catch (e) { lastErr = e; }
-            }
-            if (lastErr) { desc = `【AI 调用失败，已手动占位】${fallbackDescription(b.beat_index)}`; degraded = true; }
+            emitProgress(i + 1, beats.length, `AI 生成第 ${b.beat_index} 拍动作描述`);
+            const r = await describeBeatWithFallback('data:image/jpeg;base64,' + dataUrl, key, b.beat_index);
+            desc = r.description; source = r.degraded ? 'fallback' : 'ai';
+            if (r.degraded) degraded = true;
           } else {
             desc = fallbackDescription(b.beat_index);
           }
@@ -652,13 +710,26 @@
       ? all('SELECT * FROM sessions WHERE video_id=? ORDER BY practiced_at DESC', [videoId])
       : all('SELECT * FROM sessions ORDER BY practiced_at DESC'),
     addSession: (s) => {
+      const errs = validateSession(s);
+      if (errs.length) throw new Error(errs.join('；'));
       run('INSERT INTO sessions(video_id,practiced_at,rounds,beat_refs,self_note) VALUES(?,?,?,?,?)',
         [s.video_id, s.practiced_at || new Date().toISOString().slice(0, 16).replace('T', ' '),
          s.rounds || 1, s.beat_refs || '', s.self_note || '']);
       return one('SELECT * FROM sessions WHERE id=last_insert_rowid()');
     },
     deleteSession: (id) => run('DELETE FROM sessions WHERE id=?', [id]),
-    summary,
+    sparkCheckIn: (s) => {
+      const before = spark();
+      const row = api.addSession(s);
+      const after = spark();
+      return {
+        session: row, before, after,
+        firstToday: !before.todayDone,
+        relit: !before.todayDone && !before.yesterdayDone && after.streak === 1,
+        newMilestones: after.milestones.filter(m => m.got && !before.milestones.some(x => x.days === m.days && x.got))
+      };
+    },
+    summary, spark,
     dataInfo: () => {
       const labels = { videos: '舞曲', beats: '动作卡', sessions: '练习记录', config: '设置' };
       return { path: '手机本地存储 · IndexedDB + localStorage',
@@ -791,14 +862,203 @@
     },
     dataDir: () => '手机本地存储（应用私有目录，不上传云端）',
     openDir: () => { /* 手机端无文件管理器路径可打开 */ },
-    version: () => '2.0.1-mobile'
+    faultDemoCases: () => FAULT_CASES.map(c => ({ ...c })),
+    integritySnapshot,
+    runFaultDemo,
+    version: () => '2.2.0-mobile'
   };
+
+  // ---------- 容错演示引擎 ----------
+  // 全部走生产代码的同一条校验 / 捕获 / 回滚 / 降级路径，演示前后比对业务表快照
+  const FAULT_CASES = [
+    { key: 'input',    category: '输入容错', title: '空名称与越界参数',
+      trigger: '舞曲名称留空、默认 BPM 填 999、练习遍数填 -3',
+      catchAt: '前置校验 validateMeta / validateSession',
+      expect: '拦截写入并指出具体字段，不产生脏数据' },
+    { key: 'oversize', category: '文件容错', title: '超过 250MB 的视频',
+      trigger: '选择 260MB 的直拍文件',
+      catchAt: '导入前置校验 assertVideoFile',
+      expect: '拒绝导入并提示压缩，数据库不留半条记录' },
+    { key: 'cancel',   category: '文件容错', title: '取消选文件 / 空选择',
+      trigger: '弹出文件选择器后点取消，或直接传空文件',
+      catchAt: '导入入口空值判断',
+      expect: '正常结束并提示可重试，不卡死、不闪退' },
+    { key: 'decode',   category: '文件容错', title: '损坏或不支持的视频',
+      trigger: '导入无法解码的伪造 MP4 文件',
+      catchAt: 'probeDuration 解码失败 / 超时 + importVideoCore 回滚',
+      expect: '完整回滚数据库与媒体文件，无 pending 残留' },
+    { key: 'storage',  category: '存储容错', title: '手机存储空间不足',
+      trigger: '故障注入：写入媒体文件时抛出 QuotaExceededError',
+      catchAt: 'importVideoCore 异常捕获与回滚',
+      expect: '回滚并转换为可操作的中文提示，引导清理空间' },
+    { key: 'ai',       category: '网络容错', title: 'AI 接口超时或返回异常',
+      trigger: '故障注入：视觉模型请求超时',
+      catchAt: 'describeBeatWithFallback 降级分支',
+      expect: '自动降级为演示占位并标注，拆拍流程继续完成' },
+    { key: 'backup',   category: '数据容错', title: '损坏的 .db 备份文件',
+      trigger: '恢复一个非 SQLite 的伪造备份',
+      catchAt: 'restoreDb 表结构校验',
+      expect: '拒绝恢复并给出原因，现有数据保持原样' },
+    { key: 'empty',    category: '边界容错', title: '空结果与视频文件丢失',
+      trigger: '搜索不存在的关键词、访问已被系统清理的视频',
+      catchAt: 'search / videoObjectUrl',
+      expect: '返回空结果或明确提示重新导入，不抛未捕获异常' },
+    { key: 'spark',    category: '状态容错', title: '重复打卡与断签重燃',
+      trigger: '同一天连续记两次练习、清空连续记录后重新打卡',
+      catchAt: 'sparkCheckIn / spark 状态计算',
+      expect: '同日不重复加天数，断签后重新点燃为 1 天' }
+  ];
+
+  function integritySnapshot() {
+    const snap = {};
+    ['videos', 'beats', 'sessions', 'config'].forEach(t => {
+      const rows = all(`SELECT * FROM ${t} ORDER BY 1`);
+      let h = 2166136261;
+      const str = JSON.stringify(rows);
+      for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+      snap[t] = { rows: rows.length, hash: (h >>> 0).toString(16) };
+    });
+    return snap;
+  }
+
+  async function runFaultDemo(key) {
+    const meta = FAULT_CASES.find(c => c.key === key);
+    if (!meta) throw new Error('未知容错场景：' + key);
+    const before = integritySnapshot();
+    let detail = '', ok = false, message = '';
+    try {
+      if (key === 'input') {
+        try { api.setVideoMeta(-1, { title: '   ', bpm: 999 }); }
+        catch (e) { message = e.message; }
+        const errs = validateSession({ video_id: -1, rounds: -3 });
+        ok = message.includes('名称') && message.includes('BPM') && errs.length >= 2;
+        detail = `表单校验：「${message}」；练习记录校验：「${errs.join('；')}」。两次写入均在落库前被拦截。`;
+      } else if (key === 'oversize') {
+        try { assertVideoFile({ size: 260 * 1024 * 1024, name: '超长直拍.mp4' }); }
+        catch (e) { message = e.message; }
+        ok = message.includes('250MB');
+        detail = `260MB 文件被拒绝：「${message}」。导入前置校验未进入写库步骤。`;
+      } else if (key === 'cancel') {
+        try { await api.importVideo(null); } catch (e) { message = e.message; }
+        const alive = typeof api.summary().totalVideos === 'number';
+        ok = message.includes('没有选择视频') && alive;
+        detail = `空选择被捕获为「${message}」，随后统计接口正常响应（${alive ? '正常' : '异常'}），未卡死，可再次点击「+」。`;
+      } else if (key === 'decode') {
+        const fake = new File([new Uint8Array([0, 0, 0, 0, 0xff, 0xd8, 0xff])], '损坏测试.mp4', { type: 'video/mp4' });
+        try { await importVideoCore(fake, { probeTimeout: 1200 }); }
+        catch (e) { message = e.message; }
+        const pending = one("SELECT COUNT(*) AS n FROM videos WHERE status='pending'")?.n || 0;
+        ok = !!message && pending === 0;
+        detail = `解码失败提示「${message}」；已回滚临时记录与视频文件，pending 残留 ${pending} 条。`;
+      } else if (key === 'storage') {
+        const fake = new File(['x'], '存储不足测试.mp4', { type: 'video/mp4' });
+        try { await importVideoCore(fake, { injectStorageFailure: true }); }
+        catch (e) { message = e.message; }
+        const pending = one("SELECT COUNT(*) AS n FROM videos WHERE status='pending'")?.n || 0;
+        ok = message.includes('存储空间不足') && pending === 0;
+        detail = `捕获 QuotaExceededError 并回滚，提示「${message}」，pending 残留 ${pending} 条。`;
+      } else if (key === 'ai') {
+        const r = await describeBeatWithFallback('data:image/jpeg;base64,AAAA', '', 1, true);
+        message = r.error || '';
+        ok = r.degraded && r.description.includes('AI 接口超时') && r.description.includes('占位');
+        detail = `捕获「${message}」，自动降级为「${r.description}」，拆拍可继续完成。`;
+      } else if (key === 'backup') {
+        const r = api.restoreDb(btoa('not-a-sqlite-backup'));
+        message = r.error || '';
+        ok = !r.ok && !!r.error;
+        detail = `校验拒绝：「${message}」。恢复流程在替换数据库前中止，现有数据未受影响。`;
+      } else if (key === 'empty') {
+        const hits = api.search('不存在的关键词__demo');
+        try { await api.videoUrl(2147483647); } catch (e) { message = e.message; }
+        const s = api.summary();
+        ok = hits.length === 0 && message.includes('找不到视频文件') && typeof s.totalVideos === 'number';
+        detail = `搜索返回 ${hits.length} 条（界面显示空状态引导）；丢失视频提示「${message}」，统计模块仍正常返回。`;
+      } else if (key === 'spark') {
+        const demoVid = one('SELECT id FROM videos ORDER BY id LIMIT 1')?.id || 0;
+        if (!demoVid) db.run('PRAGMA foreign_keys = OFF;');
+        inTx++;
+        db.run('BEGIN TRANSACTION');
+        try {
+          const r1 = api.sparkCheckIn({ video_id: demoVid, rounds: 2, self_note: '容错演示' });
+          const s1 = spark();
+          const r2 = api.sparkCheckIn({ video_id: demoVid, rounds: 2, self_note: '容错演示' });
+          const s2 = spark();
+          db.run('DELETE FROM sessions');
+          const r3 = api.sparkCheckIn({ video_id: demoVid, rounds: 1, self_note: '容错演示' });
+          ok = !r2.firstToday && s2.streak === s1.streak && r3.relit && r3.after.streak === 1;
+          detail = `同日第二次打卡 firstToday=${r2.firstToday}，连练 ${s1.streak}→${s2.streak} 天未叠加；断签后重新点燃=${r3.relit}，连练回到 ${r3.after.streak} 天。演示记录已回滚。`;
+        } finally {
+          db.run('ROLLBACK');
+          inTx--;
+          if (!demoVid) db.run('PRAGMA foreign_keys = ON;');
+          persist();
+        }
+      }
+    } catch (e) {
+      console.error('[faultDemo]', key, e);
+      message = e.message || String(e);
+      ok = false;
+      detail = '演示执行出现未预期异常：' + message;
+    }
+    const after = integritySnapshot();
+    return { ...meta, ok, intact: sameSnap(before, after), detail, message, before, after };
+  }
+
+  function sameSnap(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
   function runInsertVideo(file) {
     const title = file.name.replace(/\.[^.]+$/, '').slice(0, 60) || '未命名舞曲';
     run('INSERT INTO videos(title,file_path,duration,bpm,status,tags,cover_path) VALUES(?,?,?,?,?,?,?)',
       [title, 'pending', 0, null, 'new', '', '']);
     return one('SELECT * FROM videos WHERE id=last_insert_rowid()');
+  }
+
+  // 视频时长探测：解码失败或超时都不当作成功
+  function probeDuration(url, timeoutMs = 6000) {
+    return new Promise((resolve, reject) => {
+      const v = document.getElementById('captureVideo');
+      let settled = false, duration = 0, timer = null;
+      const cleanup = () => { clearTimeout(timer); v.onloadedmetadata = null; v.onerror = null; };
+      const ok = () => { if (settled) return; settled = true; cleanup(); resolve(duration); };
+      const fail = (err) => { if (settled) return; settled = true; cleanup(); reject(err); };
+      v.onloadedmetadata = () => { duration = isFinite(v.duration) ? v.duration : 0; ok(); };
+      v.onerror = () => fail(new Error('视频格式无法播放，建议用 MP4(H.264)'));
+      timer = setTimeout(() => {
+        if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 0) { duration = v.duration; ok(); }
+        else fail(new Error('视频无法解码，请换一个 MP4(H.264) 文件试试'));
+      }, timeoutMs);
+      v.src = url;
+    });
+  }
+
+  // 导入主流程：任何一步异常都完整回滚数据库与媒体文件，不留 pending 半成品
+  async function importVideoCore(file, opts = {}) {
+    assertVideoFile(file);
+    const row = runInsertVideo(file);
+    try {
+      if (opts.injectStorageFailure) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      await mediaPut(`video/${row.id}`, file);
+      run('UPDATE videos SET file_path=? WHERE id=?', [`video/${row.id}`, row.id]);
+      const url = await videoObjectUrl(row.id);
+      const duration = await probeDuration(url, opts.probeTimeout || 6000);
+      const coverPath = `frames/cover-${row.id}.jpg`;
+      try { await captureFrame(row.id, Math.min(1, duration / 2), coverPath); }
+      catch (e) { /* 封面失败不影响导入 */ }
+      run('UPDATE videos SET duration=?, cover_path=? WHERE id=?', [duration, coverPath, row.id]);
+      return one('SELECT * FROM videos WHERE id=?', [row.id]);
+    } catch (e) {
+      try { if (videoUrlCache[row.id]) { URL.revokeObjectURL(videoUrlCache[row.id]); delete videoUrlCache[row.id]; } } catch (_) {}
+      try { await mediaDel(`video/${row.id}`); } catch (_) {}
+      try { run('DELETE FROM videos WHERE id=?', [row.id]); } catch (_) {}
+      if (e && (e.name === 'QuotaExceededError' || /quota|storage/i.test(String(e.message)))) {
+        throw new Error('手机存储空间不足，无法保存这段视频，请先清理空间或换更短的视频');
+      }
+      throw e;
+    }
   }
 
   window.apiReady = init().then(() => { window.api = api; return api; });

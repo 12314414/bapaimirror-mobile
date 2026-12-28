@@ -12,7 +12,8 @@ const state = {
   hardOnly: false, mirror: true, loopBeat: false, followMode: true, speed: 1,
   metro: { timer: null, running: false, step: 0, bpm: 120, taps: [] },
   practice: { timer: null, running: false, elapsed: 0, startedAt: 0 },
-  theme: 'dark', searchTimer: null, autoSaveTimer: null, remindChecked: ''
+  theme: 'dark', searchTimer: null, autoSaveTimer: null, remindChecked: '',
+  faultResults: {}, faultRunning: false
 };
 
 function esc(s) {
@@ -37,6 +38,17 @@ function openSheet(html) {
   overlay.innerHTML = `<div class="sheet"><div class="sheet-handle"></div>${html}</div>`;
   overlay.classList.add('show');
   syncBack();
+}
+// 统一异常反馈：发生了什么 → 系统怎么处理 → 接下来能做什么
+function faultNotice(title, cause, handled, next, retryFn) {
+  openSheet(`<div class="fn-head"><span class="fn-ico">${I.warning(22)}</span><h3>${esc(title)}</h3></div>
+    <div class="fn-row"><span class="fn-label">原因</span><p>${esc(cause)}</p></div>
+    <div class="fn-row"><span class="fn-label ok">处理</span><p>${esc(handled)}</p></div>
+    <div class="fn-row"><span class="fn-label">建议</span><p>${esc(next)}</p></div>
+    <div class="sheet-actions"><button class="btn" id="fnClose">知道了</button>
+      ${retryFn ? `<button class="btn btn-primary" id="fnRetry">${I.refresh(15)} 再试一次</button>` : ''}</div>`);
+  $('#fnClose').onclick = closeSheet;
+  if (retryFn) $('#fnRetry').onclick = () => { closeSheet(); retryFn(); };
 }
 function confirmSheet(title, text, okLabel, onOk, danger = false) {
   openSheet(`<h3>${danger ? I.warning(18) : I.check(18)} ${esc(title)}</h3>
@@ -84,8 +96,8 @@ function initChrome() {
   state.metro.bpm = Number(cfg.default_bpm) || 120;
 }
 
-const TITLES = { library: '舞曲库', detail: '练习室', stats: '练习记录', me: '我的' };
-const SUBS = { library: 'DANCE LIBRARY', detail: 'PRACTICE STUDIO', stats: 'PRACTICE LOG', me: 'PROFILE' };
+const TITLES = { library: '舞曲库', detail: '练习室', spark: '续火花', stats: '练习记录', me: '我的', fault: '容错演示' };
+const SUBS = { library: 'DANCE LIBRARY', detail: 'PRACTICE STUDIO', spark: 'DAILY SPARK', stats: 'PRACTICE LOG', me: 'PROFILE', fault: 'FAULT TOLERANCE' };
 function setTab(view) {
   state.view = view;
   $$('.dock-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
@@ -102,8 +114,10 @@ async function switchView(view, opts = {}) {
   content.scrollTop = 0;
   if (view === 'library') await renderLibrary();
   else if (view === 'detail') await renderDetail(opts.reset);
+  else if (view === 'spark') await renderSpark();
   else if (view === 'stats') await renderStats();
   else if (view === 'me') await renderMe();
+  else if (view === 'fault') await renderFault();
 }
 function stopStudio() {
   const p = $('#playerVideo');
@@ -158,6 +172,7 @@ function posterGrad(id) {
 async function renderLibrary() {
   state.videos = await window.api.listVideos();
   const s = window.api.summary();
+  const sp = window.api.spark();
   const allTags = window.api.allTags();
   if (!state.videos.length) {
     content.innerHTML = `
@@ -229,8 +244,8 @@ async function renderLibrary() {
 
   content.innerHTML = `
     <div class="greet stagger"><div><div class="greet-title">${greetText()}</div>
-      <div class="greet-sub">今天也要跳得漂亮</div></div>
-      <div class="streak-chip">${I.star(1, 13)} 连练 ${s.streak} 天</div></div>
+      <div class="greet-sub">${sp.todayDone ? '今日火花已续上，跳得漂亮' : '今天跳一段，把火花续上'}</div></div>
+      <button class="streak-chip ${sp.todayDone ? 'lit' : ''}" id="goSpark">${I.flame(13)} ${sp.streak} 天<span class="spark-dot"></span></button></div>
     <div class="hero-card stagger" id="heroCard" data-id="${featured.id}">
       ${fCover ? `<img class="hero-bg" src="${fCover}" alt="">` : ''}
       <div class="hero-noise"></div><div class="hero-scrim"></div>
@@ -247,7 +262,7 @@ async function renderLibrary() {
     </div>
     <div class="stat-strip stagger">
       <div class="stat-box"><div class="stat-val">${s.totalRounds}<em>遍</em></div><div class="stat-lbl">累计练习</div></div>
-      <div class="stat-box"><div class="stat-val">${s.streak}<em>天</em></div><div class="stat-lbl">连续打卡</div></div>
+      <button class="stat-box stat-link" id="statSpark"><div class="stat-val">${s.streak}<em>天</em></div><div class="stat-lbl">火花连练</div></button>
       <div class="stat-box"><div class="stat-val">${s.masteredBeats}<em>/${s.totalBeats}</em></div><div class="stat-lbl">动作已掌握</div></div>
     </div>
     <div class="section-head"><div class="section-title">${I.film(17)} 我的舞曲 <span class="panel-sub">${list.length} 支</span></div>
@@ -271,6 +286,8 @@ async function renderLibrary() {
     img.className = 'poster-img'; img.src = url; img.alt = '';
     p.insertBefore(img, p.firstChild);
   });
+  $('#goSpark').onclick = () => switchView('spark');
+  $('#statSpark').onclick = () => switchView('spark');
   $('#heroGo').onclick = (e) => { e.stopPropagation(); featured.status === 'ready' ? openDetail(featured.id) : doSplit(featured.id); };
   $('#heroCard').onclick = (e) => { if (e.target.closest('#heroGo')) return; featured.status === 'ready' ? openDetail(featured.id) : doSplit(featured.id); };
   $('#sortSel').onchange = e => { state.sort = e.target.value; renderLibrary(); };
@@ -375,7 +392,12 @@ async function doImport() {
           <button class="btn btn-primary" id="imSplit">${I.sparkle(15)} 立即拆拍</button></div>`);
       $('#imLater').onclick = closeSheet;
       $('#imSplit').onclick = () => { closeSheet(); doSplit(v.id); };
-    } catch (e) { toast('导入失败：' + e.message, 'err'); }
+    } catch (e) {
+      faultNotice('视频导入未成功', e.message || '未知错误',
+        '已回滚临时记录和视频文件，舞曲库保持原样，不会留下半成品。',
+        '建议换一个 MP4（H.264）格式、小于 250MB 的视频；若提示空间不足，先清理手机存储后再试。',
+        () => doImport());
+    }
   };
 }
 
@@ -406,13 +428,17 @@ async function doSplit(videoId) {
       if (res.degraded) setTimeout(() => toast('部分描述为演示占位，可在练习室里直接修改', 'err'), 600);
       openDetail(videoId);
     } else {
-      openSheet(`<div class="empty"><div class="empty-art" style="color:var(--danger)">${I.warning(38)}</div>
-        <div class="empty-title">拆拍失败</div><div class="empty-sub">${esc(res.error)}<br>视频已保留，可以重试。</div>
-        <button class="btn btn-primary" id="retrySplit">${I.refresh(16)} 重试拆拍</button></div>`);
-      $('#retrySplit').onclick = () => { closeSheet(); doSplit(videoId); };
+      faultNotice('拆拍失败', res.error || '处理过程中出现异常',
+        '视频和已有动作卡都已保留，未写入不完整数据。',
+        '可以重试拆拍；若反复失败，在「我的」里清空 AI Key 也能用演示描述走通流程。',
+        () => doSplit(videoId));
     }
   } catch (e) {
-    closeSheet(); toast('拆拍出错：' + e.message, 'err');
+    closeSheet();
+    faultNotice('拆拍过程出错', e.message || '未知错误',
+      '已停止本次拆拍，视频文件仍保存在手机本地。',
+      '稍后重试，或检查网络与 AI Key 设置。',
+      () => doSplit(videoId));
   }
 }
 
@@ -858,6 +884,149 @@ function showRecordAddBeat(videoId, atSec) {
   };
 }
 
+// ---------- 续火花打卡 ----------
+function flameSvg(extra = '') {
+  return `<svg class="spark-flame-svg ${extra}" viewBox="0 0 120 150" aria-hidden="true">
+    <defs>
+      <linearGradient id="spOuter" x1="0" y1="0" x2=".3" y2="1">
+        <stop offset="0%" stop-color="#ffe9a8"/><stop offset="42%" stop-color="#ff9a4d"/><stop offset="100%" stop-color="#ff4a60"/>
+      </linearGradient>
+      <linearGradient id="spInner" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#fff9de"/><stop offset="100%" stop-color="#ffc46a"/>
+      </linearGradient>
+    </defs>
+    <path d="M60 146c26 0 44-18 44-43 0-17-8-31-20-43 1 12-3 20-10 24 3-22-7-40-26-58 3 19-9 30-19 43-9 12-13 23-13 34 0 25 18 43 44 43z" fill="url(#spOuter)"/>
+    <path d="M60 142c-15 0-25-11-25-25 0-11 6-19 14-27 0 8 3 13 7 15 2-13 8-22 18-30-1 11 4 17 9 24 5 7 7 12 7 18 0 14-10 25-30 25z" fill="url(#spInner)" opacity=".92"/>
+  </svg>`;
+}
+function sparkStatusText(sp) {
+  if (sp.todayDone && sp.yesterdayDone) return `已连着跳了 ${sp.streak} 天，今天的火花也续上了`;
+  if (sp.todayDone) return '火花重新点燃，从今天继续攒';
+  if (sp.yesterdayDone) return `昨天没断，今天再跳一次就续上 ${sp.streak + 1} 天`;
+  return '火花暂时熄了，今天跳一段就能重新点燃';
+}
+function sparkBurst() {
+  const el = $('#sparkFlame');
+  if (!el) return;
+  el.classList.remove('burst');
+  void el.offsetWidth;
+  el.classList.add('burst');
+  setTimeout(() => el.classList.remove('burst'), 1400);
+}
+function sparkFeedback(r) {
+  if (r.firstToday) {
+    sparkBurst();
+    const msg = r.relit ? '火花重新点燃了，第 1 天开始' : `火花续上了，连续 ${r.after.streak} 天`;
+    toast(msg, 'ok');
+  } else toast(`今天的火花已经亮着，又多记了一次练习`, 'ok');
+  if (r.newMilestones?.length) {
+    setTimeout(() => toast(`解锁「${r.newMilestones[0].name}」`, 'ok'), 1200);
+  }
+  checkWeeklyGoal();
+}
+async function renderSpark() {
+  const sp = window.api.spark();
+  const vids = await window.api.listVideos();
+  const pad = sp.recent28.length ? sp.recent28[0].weekday : 0;
+  const cells = `${'<span class="sp-cal-pad"></span>'.repeat(pad)}` + sp.recent28.map(d => {
+    const lit = d.rounds > 0;
+    return `<button class="sp-cal-cell ${lit ? 'lit' : ''} ${d.today ? 'today' : ''}" data-day="${d.day}" data-rounds="${d.rounds}"
+      title="${d.day} · ${d.rounds} 遍"><i>${d.date}</i>${lit ? `<span class="sp-cal-dot">${I.flame(9)}</span>` : ''}</button>`;
+  }).join('');
+  const ladder = sp.levels.slice(1).map(l => `
+    <div class="sp-rung ${sp.streak >= l.min ? 'got' : ''}">
+      <div class="rung-dot">${sp.streak >= l.min ? I.check(12) : l.min}</div>
+      <b>${l.name}</b><small>${l.min} 天</small></div>`).join('');
+  const nextText = sp.next
+    ? `再连 ${sp.next.min - sp.streak} 天升到「${sp.next.name}」 · 历史最长 ${sp.bestStreak} 天`
+    : `已到最高等级「不灭」 · 历史最长 ${sp.bestStreak} 天`;
+  const miles = sp.milestones.map(m => `
+    <div class="sp-mile ${m.got ? 'got' : ''}">
+      <span class="sp-mile-day">${m.days}<em>天</em></span>
+      <span class="sp-mile-body"><b>${m.name}</b><small>${m.desc}</small></span>
+      <span class="sp-mile-ico">${m.got ? I.check(14) : I.flame(14)}</span></div>`).join('');
+
+  content.innerHTML = `
+    <div class="spark-hero ${sp.level.cls} ${sp.todayDone ? 'is-lit' : 'is-pending'} ${sp.streak === 0 ? 'is-cold' : ''} stagger" id="sparkHero">
+      <div class="spark-aurora"></div><div class="spark-ring"></div><div class="spark-ring ring2"></div>
+      <div class="spark-kicker">DAILY SPARK · 每日续火花</div>
+      <div class="spark-flame" id="sparkFlame">${flameSvg()}</div>
+      <div class="spark-number"><b>${sp.streak}</b><span>天</span></div>
+      <div class="spark-level">${sp.level.name} <em>${sp.level.en}</em></div>
+      <div class="spark-status">${sparkStatusText(sp)}</div>
+      <div class="spark-timer">${I.clock(12)} 今日剩余 ${sp.remainingText} 截止</div>
+    </div>
+    <div class="spark-cta stagger">
+      <button class="btn btn-primary btn-spark" id="btnSparkCheck">${I.flame(17)} ${sp.todayDone ? '再记一次练习' : '续火花 · 打卡跳舞'}</button>
+      <button class="btn btn-glass" id="btnSparkDance">${I.play(15)} 直接开跳</button>
+    </div>
+    <div class="panel stagger"><div class="panel-h"><h3>${I.trophy(16)} 火花等级</h3>
+      <span class="panel-sub">最长 ${sp.bestStreak} 天</span></div>
+      <div class="sp-ladder">${ladder}</div>
+      <div class="sp-progress"><div class="sp-progress-fill" style="width:${sp.next ? Math.min(100, Math.round(sp.streak / sp.next.min * 100)) : 100}%"></div></div>
+      <div class="set-hint">${nextText}</div></div>
+    <div class="panel"><div class="panel-h"><h3>${I.grid(16)} 28 天火花日历</h3>
+      <span class="panel-sub">${sp.totalDays} 天跳过后留痕</span></div>
+      <div class="sp-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+      <div class="sp-cal">${cells}</div>
+      <div class="sp-cal-foot"><span><i class="sp-key on"></i>已打卡</span><span><i class="sp-key"></i>未练习</span><span style="margin-left:auto">点亮的日子会连成火花</span></div></div>
+    <div class="panel"><div class="panel-h"><h3>${I.sparkle(16)} 里程碑</h3><span class="panel-sub">${sp.milestones.filter(m => m.got).length} / ${sp.milestones.length}</span></div>
+      <div class="sp-miles">${miles}</div></div>
+    <div class="spark-rule">每天 0 点前记一次练习，火花就续上；同一天记多次不叠加天数，但遍数会计入统计。隔了一天没跳，第二天重新从 1 天点起，历史最长纪录会一直留着。</div>`;
+
+  $('#btnSparkCheck').onclick = () => showSparkCheckIn(vids, false);
+  $('#btnSparkDance').onclick = () => showSparkCheckIn(vids, true);
+  $$('.sp-cal-cell', content).forEach(b => b.onclick = () => {
+    const day = b.dataset.day, rounds = Number(b.dataset.rounds) || 0;
+    if (!rounds) return toast('这天没有练习记录');
+    const list = window.api.listSessions(null).filter(x => String(x.practiced_at).startsWith(day));
+    const titleMap = {};
+    window.api.listVideos().forEach(v => titleMap[v.id] = v.title);
+    openSheet(`<h3>${I.flame(18)} ${day}</h3>
+      <div class="sheet-sub">当天练了 ${rounds} 遍，火花没有断</div>
+      ${list.map(sn => `<div class="sp-day-item"><b>${esc(titleMap[sn.video_id] || '已删除的舞曲')}</b>
+        <span>${sn.rounds} 遍 · ${fmtTime(sn.practiced_at).slice(11)}</span>
+        ${sn.self_note ? `<small>${esc(sn.self_note)}</small>` : ''}</div>`).join('')}`);
+  });
+}
+function showSparkCheckIn(vids, jumpToDance) {
+  if (!vids.length) {
+    confirmSheet('先导入一段舞曲', '火花打卡要记在具体的舞曲上，先去舞曲库导入视频吧', '去导入', () => switchView('library'));
+    return;
+  }
+  const s = window.api.summary();
+  const picked = s.byVideo.find(v => v.rounds > 0) || vids[0];
+  const secs = Math.floor(state.practice.elapsed);
+  const suggest = secs > 30 ? Math.max(1, Math.round(secs / 45)) : 3;
+  openSheet(`<h3>${I.flame(18)} ${jumpToDance ? '开跳前挑一支' : '续火花打卡'}</h3>
+    <div class="sheet-sub">${jumpToDance ? '选好舞曲就进练习室，计时会自动开始；跳完再回来打卡' : '跳完记一笔，今天的火花就亮起来了'}</div>
+    <div class="set-row"><label>跳哪一支</label>
+      <select id="spVideo">${vids.map(v => `<option value="${v.id}" ${v.id === picked.id ? 'selected' : ''}>${esc(v.title)}</option>`).join('')}</select></div>
+    ${jumpToDance ? '' : `
+      <div class="set-row"><label>今天练了几遍</label><input type="number" id="spRounds" min="1" max="999" value="${suggest}"></div>
+      <div class="set-row"><label>一句今日战报（可选）</label><input type="text" id="spNote" maxlength="80" placeholder="例如：副歌那八拍终于顺了"></div>`}
+    <div class="sheet-actions"><button class="btn" id="spCancel">取消</button>
+      <button class="btn btn-primary" id="spOk">${jumpToDance ? I.play(15) + ' 开始跳' : I.flame(15) + ' 点亮火花'}</button></div>`);
+  $('#spCancel').onclick = closeSheet;
+  $('#spOk').onclick = async () => {
+    const vid = Number($('#spVideo').value) || vids[0].id;
+    const rounds = jumpToDance ? Math.max(1, suggest) : (Number($('#spRounds')?.value) || 1);
+    const note = jumpToDance ? '' : ($('#spNote')?.value || '').trim();
+    closeSheet();
+    if (jumpToDance) {
+      await openDetail(vid);
+      state.practice.elapsed = 0;
+      startPractice();
+      toast('练习计时已开始，跳完记得回来续火花', 'ok');
+      return;
+    }
+    const r = window.api.sparkCheckIn({ video_id: vid, rounds, self_note: note || '续火花打卡' });
+    state.coverCache = {};
+    sparkFeedback(r);
+    await renderSpark();
+  };
+}
+
 // ---------- 练习打卡 ----------
 function showRecordModal(videoId) {
   const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
@@ -873,15 +1042,16 @@ function showRecordModal(videoId) {
       <button class="btn btn-primary" id="recSave">${I.save(15)} 保存</button></div>`);
   $('#recCancel').onclick = closeSheet;
   $('#recSave').onclick = async () => {
-    await window.api.addSession({
+    const payload = {
       video_id: videoId, practiced_at: $('#recTime').value.trim(),
       rounds: Number($('#recRounds').value) || 1, beat_refs: $('#recBeats').value.trim(),
       self_note: $('#recNote').value.trim()
-    });
+    };
     closeSheet();
+    const r = window.api.sparkCheckIn(payload);
     resetPractice();
-    toast('练习已记录', 'ok');
-    checkWeeklyGoal();
+    if (r.firstToday) sparkFeedback(r);
+    else { toast('练习已记录', 'ok'); checkWeeklyGoal(); }
   };
 }
 function goalNote(done, goal) {
@@ -901,9 +1071,12 @@ async function checkWeeklyGoal() {
 
 // ---------- 记录 ----------
 function achievements(s) {
+  const sp = window.api.spark();
   return [
     ['首次打卡', '完成第一次练习', s.totalSessions >= 1, I.check(16)],
-    ['连练三天', '连续练习 3 天', s.streak >= 3, I.flame ? I.flame(16) : I.star(1, 16)],
+    ['连练三天', '火花连满 3 天', sp.bestStreak >= 3, I.flame(16)],
+    ['七日不熄', '火花连满 7 天', sp.bestStreak >= 7, I.flame(16)],
+    ['月度不灭', '火花连满 30 天', sp.bestStreak >= 30, I.flame(16)],
     ['百遍磨炼', '累计练满 50 遍', s.totalRounds >= 50, I.trophy(16)],
     ['动作收藏家', '掌握 10 张动作卡', s.masteredBeats >= 10, I.sparkle(16)]
   ];
@@ -1038,11 +1211,17 @@ function renderDataPanel() {
         const b64 = await window.api.pickDbBase64();
         if (!b64) return;
         const r = window.api.restoreDb(b64);
-        if (!r.ok) return toast('恢复失败：' + r.error, 'err');
+        if (!r.ok) return faultNotice('备份恢复未执行', r.error || '文件校验未通过',
+          '已在替换数据库前中止，当前舞曲和练习记录保持不变。',
+          '请选择由本应用「备份数据库」导出的 .db 文件，确认文件没有损坏。');
         toast('备份已恢复', 'ok');
         state.current = null; state.coverCache = {};
         switchView('me');
-      } catch (e) { toast('恢复失败：' + e.message, 'err'); }
+      } catch (e) {
+        faultNotice('备份恢复出错', e.message || '读取文件失败',
+          '当前数据库未被替换，原有数据保持原样。',
+          '重新选择备份文件，或先备份当前数据再试。');
+      }
     };
     $('#btnCsv').onclick = () => {
       const r = window.api.exportCsv(view.table); toast(`已导出 ${r.n} 行 CSV`, 'ok');
@@ -1096,6 +1275,11 @@ async function renderMe() {
     <div class="panel"><div class="panel-h"><h3>${I.folder(16)} 数据中心</h3>
       <span class="panel-sub">已用 ${usedMb} MB / ${quotaMb} MB</span></div>
       ${renderDataPanel()}</div>
+    <div class="panel"><div class="panel-h"><h3>${I.shield(16)} 容错演示</h3>
+      <span class="panel-sub">异常场景自检</span></div>
+      <div class="set-item"><div class="set-ico">${I.shield(17)}</div>
+        <div class="set-body"><b>一键验证 9 类异常</b><small>输入、文件、存储、网络、数据、边界与打卡状态，演示前后自动比对数据完整性</small></div>
+        <button class="btn btn-sm btn-primary" id="goFault">进入</button></div></div>
     <div class="panel"><div class="panel-h"><h3>${I.wave(16)} 关于八拍镜</h3></div>
       <div class="set-hint">手机版 ${esc(window.api.version())} · 把爱豆的舞台直拍拆成八拍动作卡，镜像慢放、逐拍循环、跟拍打卡，都在手机本地完成。</div></div>`;
   $('#thDark').onclick = () => { applyTheme('dark'); window.api.setConfig({ theme: 'dark' }); renderMe(); };
@@ -1111,12 +1295,89 @@ async function renderMe() {
   $('#clearKey').onclick = () => { window.api.setConfig({ api_key: '' }); toast('已清空 Key', 'ok'); renderMe(); };
   let remindOn = cfg.remind_enabled === '1';
   $('#swRemind').onclick = () => { remindOn = !remindOn; $('#swRemind').classList.toggle('on', remindOn); };
+  $('#goFault').onclick = () => switchView('fault');
   $('#testNotify').onclick = async () => toast(await window.api.notifyTest() ? '通知已发出' : '当前环境不支持系统通知', 'ok');
   $('#saveGoal').onclick = () => {
     window.api.setConfig({ weekly_goal: Number($('#cfgGoal').value) || 0,
       remind_enabled: remindOn ? '1' : '0', remind_time: $('#cfgRemindTime').value || '20:00' });
     toast('目标与提醒已保存', 'ok');
   };
+}
+
+// ---------- 容错演示 ----------
+function faultResultHtml(r) {
+  const snap = ['videos', 'beats', 'sessions', 'config']
+    .map(t => `${t} ${r.before[t].rows}→${r.after[t].rows}`).join(' · ');
+  return `<div class="ft-badges">
+      <span class="ft-badge ${r.ok ? 'ok' : 'bad'}">${r.ok ? I.check(12) + ' 已按预期处理' : I.warning(12) + ' 未通过'}</span>
+      <span class="ft-badge ${r.intact ? 'ok' : 'bad'}">${r.intact ? I.shield(12) + ' 数据完好' : I.warning(12) + ' 数据有变化'}</span>
+    </div>
+    <div class="ft-detail">${esc(r.detail)}</div>
+    <div class="ft-snap">业务表快照 ${esc(snap)}</div>`;
+}
+function faultCardHtml(c, idx) {
+  const r = state.faultResults[c.key];
+  return `<div class="panel ft-card ${r ? (r.ok && r.intact ? 'pass' : 'fail') : ''}" id="ftCard-${c.key}">
+    <div class="ft-top"><span class="ft-no">${String(idx + 1).padStart(2, '0')}</span>
+      <span class="ft-cat">${esc(c.category)}</span>
+      <b class="ft-title">${esc(c.title)}</b>
+      <button class="btn btn-sm" id="ftBtn-${c.key}">${r ? '重跑' : '运行'}</button></div>
+    <div class="ft-meta"><span>触发</span><p>${esc(c.trigger)}</p></div>
+    <div class="ft-meta"><span>捕获</span><p>${esc(c.catchAt)}</p></div>
+    <div class="ft-meta"><span>预期</span><p>${esc(c.expect)}</p></div>
+    <div class="ft-result" id="ftRes-${c.key}">${r ? faultResultHtml(r) : '<span class="ft-idle">未运行 · 点「运行」实机触发异常</span>'}</div>
+  </div>`;
+}
+function updateFaultSummary() {
+  const cases = window.api.faultDemoCases();
+  const done = cases.filter(c => state.faultResults[c.key]);
+  const pass = done.filter(c => state.faultResults[c.key].ok && state.faultResults[c.key].intact);
+  const el = $('#ftSummary');
+  if (el) el.innerHTML = `已运行 <b>${done.length}</b> / ${cases.length} · 按预期处理 <b>${pass.length}</b> · 数据完整性 <b>${done.length && done.every(c => state.faultResults[c.key].intact) ? '全部通过' : '待检查'}</b>`;
+  const btn = $('#faultRunAll');
+  if (btn) { btn.disabled = state.faultRunning; btn.textContent = state.faultRunning ? '正在逐项运行…' : '一键运行全部场景'; }
+}
+async function runFaultCase(key) {
+  const btn = $('#ftBtn-' + key), box = $('#ftRes-' + key), card = $('#ftCard-' + key);
+  if (btn) btn.disabled = true;
+  if (box) box.innerHTML = '<span class="ft-idle">正在触发真实异常并捕获…</span>';
+  try {
+    const r = await window.api.runFaultDemo(key);
+    state.faultResults[key] = r;
+    if (box) box.innerHTML = faultResultHtml(r);
+    if (card) { card.classList.toggle('pass', r.ok && r.intact); card.classList.toggle('fail', !(r.ok && r.intact)); }
+  } catch (e) {
+    if (box) box.innerHTML = `<span class="ft-badge bad">${I.warning(12)} 演示异常：${esc(e.message)}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '重跑'; }
+    updateFaultSummary();
+  }
+}
+async function runAllFaultCases() {
+  if (state.faultRunning) return;
+  state.faultRunning = true;
+  updateFaultSummary();
+  for (const c of window.api.faultDemoCases()) await runFaultCase(c.key);
+  state.faultRunning = false;
+  updateFaultSummary();
+  const cases = window.api.faultDemoCases();
+  const allOk = cases.every(c => state.faultResults[c.key]?.ok && state.faultResults[c.key]?.intact);
+  toast(allOk ? '9 类异常全部按预期处理，数据完好' : '部分场景未通过，请查看结果卡', allOk ? 'ok' : 'err');
+}
+async function renderFault() {
+  const cases = window.api.faultDemoCases();
+  content.innerHTML = `
+    <div class="ft-hero stagger"><div class="ft-hero-ico">${I.shield(30)}</div>
+      <div class="ft-hero-title">容错演示 · 异常场景自检</div>
+      <div class="ft-hero-sub">下面每一项都会真实触发异常，走生产代码的校验、捕获、回滚或降级分支，并在运行前后比对四张业务表的数据快照。演示不会改动你的舞曲和练习记录。</div>
+      <button class="btn btn-primary" id="faultRunAll">${I.play(15)} 一键运行全部场景</button>
+      <div class="ft-summary" id="ftSummary"></div>
+    </div>
+    ${cases.map(faultCardHtml).join('')}
+    <div class="spark-rule">异常提示统一采用「原因 → 处理 → 建议」三段式，保证不闪退、不留脏数据、可继续操作</div>`;
+  $('#faultRunAll').onclick = runAllFaultCases;
+  cases.forEach(c => { $('#ftBtn-' + c.key).onclick = () => runFaultCase(c.key); });
+  updateFaultSummary();
 }
 
 function checkDailyReminder() {
@@ -1128,7 +1389,7 @@ function checkDailyReminder() {
   const key = today + ' ' + cfg.remind_time;
   if (hm >= (cfg.remind_time || '20:00') && state.remindChecked !== key) {
     const has = window.api.listSessions(null).some(x => String(x.practiced_at).startsWith(today));
-    if (!has) toast('今天还没练哦，挑一支舞热热身吧', 'err');
+    if (!has) toast('今天的火花还没续上，挑一支舞跳起来吧', 'err');
     state.remindChecked = key;
   }
 }
