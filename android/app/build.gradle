@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.niuniu.bapaimirror'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.niuniu.bapaimirror'
+        minSdk 24
+        targetSdk 34
+        versionCode 11
+        versionName '2.5.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('BAPAIMIRROR_KEYSTORE') ?: '../bapaimirror.jks')
+            storePassword System.getenv('BAPAIMIRROR_STORE_PWD') ?: ''
+            keyAlias 'bapaimirror'
+            keyPassword System.getenv('BAPAIMIRROR_KEY_PWD') ?: ''
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    aaptOptions {
+        noCompress 'wasm', 'woff2'
+    }
+}
