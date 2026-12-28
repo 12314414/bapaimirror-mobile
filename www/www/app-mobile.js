@@ -13,7 +13,10 @@ const state = {
   metro: { timer: null, running: false, step: 0, bpm: 120, taps: [] },
   practice: { timer: null, running: false, elapsed: 0, startedAt: 0 },
   theme: 'dark', searchTimer: null, autoSaveTimer: null, remindChecked: '',
-  faultResults: {}, faultRunning: false
+  faultResults: {}, faultRunning: false,
+  rec: { mood: '', style: '不限', level: '不限', duration: '不限', result: null, busy: false },
+  cmp: { selfId: null, videoId: null, mirror: true, speed: 1, offset: 0, frameIdx: 0, busy: false },
+  pendingRec: null
 };
 
 function esc(s) {
@@ -27,17 +30,82 @@ function toast(msg, type = '') {
   t.className = 'toast ' + type;
   t.innerHTML = `${type === 'ok' ? I.check(15) : type === 'err' ? I.warning(15) : I.sparkle(15)}<span>${esc(msg)}</span>`;
   toastWrap.appendChild(t);
-  setTimeout(() => t.remove(), 3200);
+  try { navigator.vibrate?.(type === 'err' ? 18 : 8); } catch (e) {}
+  setTimeout(() => { t.classList.add('leaving'); setTimeout(() => t.remove(), 220); }, 3000);
 }
 function syncBack() {
-  const can = overlay.classList.contains('show') || !$('#searchDrawer').hidden || state.view !== 'library';
+  const can = !!$('.video-modal') || overlay.classList.contains('show') || !$('#searchDrawer').hidden || state.view !== 'library';
   window.BapaimirrorBridge?.setCanGoBack?.(can);
 }
-function closeSheet() { overlay.classList.remove('show'); overlay.innerHTML = ''; syncBack(); }
+let sheetToken = 0;
+function closeSheet() {
+  sheetToken++;
+  const tok = sheetToken;
+  overlay.classList.remove('show');
+  syncBack();
+  setTimeout(() => { if (tok === sheetToken) overlay.innerHTML = ''; }, 280);
+}
+function bindSheetDrag() {
+  const sheet = $('.sheet', overlay);
+  if (!sheet) return;
+  let startY = 0, dy = 0, t0 = 0, dragging = false;
+  const onStart = e => {
+    if (e.target.closest('input,select,textarea,button,.rv-list,.db-table-wrap')) return;
+    startY = e.touches[0].clientY; t0 = Date.now(); dy = 0; dragging = true;
+    sheet.classList.add('dragging');
+  };
+  const onMove = e => {
+    if (!dragging) return;
+    dy = Math.max(0, e.touches[0].clientY - startY);
+    sheet.style.transform = `translateY(${dy}px)`;
+  };
+  const onEnd = () => {
+    if (!dragging) return;
+    dragging = false;
+    const fast = dy > 24 && (Date.now() - t0) < 260;
+    sheet.style.transform = '';
+    sheet.classList.remove('dragging');
+    if (dy > 90 || fast) { sheet.classList.add('dismiss'); closeSheet(); }
+    else { sheet.classList.add('settling'); setTimeout(() => sheet.classList.remove('settling'), 300); }
+  };
+  sheet.addEventListener('touchstart', onStart, { passive: true });
+  sheet.addEventListener('touchmove', onMove, { passive: true });
+  sheet.addEventListener('touchend', onEnd, { passive: true });
+  sheet.addEventListener('touchcancel', onEnd, { passive: true });
+}
 function openSheet(html) {
+  sheetToken++;
   overlay.innerHTML = `<div class="sheet"><div class="sheet-handle"></div>${html}</div>`;
+  bindSheetDrag();
   overlay.classList.add('show');
   syncBack();
+}
+function addRipple(e) {
+  const el = e.target.closest('button,.poster,.hero-card,.wish-item,.rv-item,.dock-item');
+  if (!el || el.disabled || getComputedStyle(el).overflow === 'visible') return;
+  const r = el.getBoundingClientRect();
+  const d = document.createElement('span');
+  d.className = 'ripple';
+  d.style.left = (e.clientX - r.left) + 'px';
+  d.style.top = (e.clientY - r.top) + 'px';
+  el.appendChild(d);
+  setTimeout(() => d.remove(), 560);
+}
+function animateNums(root = content) {
+  $$('.stat-val', root).forEach(el => {
+    const raw = el.innerHTML;
+    const m = raw.match(/^(\d+)(<em>.*<\/em>)?$/);
+    if (!m) return;
+    const target = Number(m[1]), suffix = m[2] || '';
+    const t0 = performance.now();
+    const step = now => {
+      const p = Math.min(1, (now - t0) / 520);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.innerHTML = Math.round(target * eased) + suffix;
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
 }
 // 统一异常反馈：发生了什么 → 系统怎么处理 → 接下来能做什么
 function faultNotice(title, cause, handled, next, retryFn) {
@@ -87,6 +155,8 @@ function initChrome() {
   $('#searchIco').innerHTML = I.search(15);
   $('#searchIco2').innerHTML = I.search(15);
   $('#btnSearchClose').innerHTML = I.close(15);
+  $('#aiPickIco').innerHTML = I.sparkle(18);
+  $('#aiPickArrow').innerHTML = I.next(15);
   $('#fabIco').innerHTML = I.plus(22);
   $$('.dock-ico[data-ico]').forEach(el => { el.innerHTML = I[el.dataset.ico] ? I[el.dataset.ico](20) : ''; });
   const cfg = window.api.getConfig();
@@ -96,34 +166,46 @@ function initChrome() {
   state.metro.bpm = Number(cfg.default_bpm) || 120;
 }
 
-const TITLES = { library: '舞曲库', detail: '练习室', spark: '续火花', stats: '练习记录', me: '我的', fault: '容错演示' };
-const SUBS = { library: 'DANCE LIBRARY', detail: 'PRACTICE STUDIO', spark: 'DAILY SPARK', stats: 'PRACTICE LOG', me: 'PROFILE', fault: 'FAULT TOLERANCE' };
+const TITLES = { library: '舞曲库', detail: '练习室', spark: '续火花', stats: '练习记录', me: '我的', fault: '容错演示', compare: '对比纠错' };
+const SUBS = { library: 'DANCE LIBRARY', detail: 'PRACTICE STUDIO', spark: 'DAILY SPARK', stats: 'PRACTICE LOG', me: 'PROFILE', fault: 'FAULT TOLERANCE', compare: 'SELF REVIEW' };
 function setTab(view) {
   state.view = view;
   $$('.dock-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   $('#viewTitle').textContent = TITLES[view] || '';
   $('#viewSub').textContent = SUBS[view] || '';
-  $('#btnBack').hidden = view !== 'detail';
+  $('#btnBack').hidden = view !== 'detail' && view !== 'compare';
   $('#fabImport').hidden = view !== 'library';
   $('#searchDrawer').hidden = true;
   syncBack();
 }
 async function switchView(view, opts = {}) {
   if (state.view === 'detail' && view !== 'detail') stopStudio();
+  if (state.view === 'compare' && view !== 'compare') stopComparePlayers();
   setTab(view);
   content.scrollTop = 0;
+  content.classList.remove('view-enter');
+  void content.offsetWidth;
+  content.classList.add('view-enter');
   if (view === 'library') await renderLibrary();
   else if (view === 'detail') await renderDetail(opts.reset);
   else if (view === 'spark') await renderSpark();
   else if (view === 'stats') await renderStats();
   else if (view === 'me') await renderMe();
   else if (view === 'fault') await renderFault();
+  else if (view === 'compare') await renderCompare(opts);
+  if (view === 'library' || view === 'spark' || view === 'stats') animateNums();
 }
 function stopStudio() {
   const p = $('#playerVideo');
   if (p && !p.paused) p.pause();
   stopMetro(false);
   stopPractice();
+}
+function stopComparePlayers() {
+  ['#cmpRefVideo', '#cmpSelfVideo'].forEach(s => {
+    const v = $(s);
+    if (v && !v.paused) v.pause();
+  });
 }
 function stopPractice() {
   if (state.practice.timer) clearInterval(state.practice.timer);
@@ -159,6 +241,155 @@ async function runSearch(q) {
   });
 }
 
+// ---------- AI 选曲：不知道扒什么 ----------
+function rcChipGroup(id, label, opts, cur) {
+  return `<div class="rc-group"><label>${label}</label><div class="rc-chips" id="${id}">${opts.map(o =>
+    `<button class="rc-chip ${cur === o ? 'active' : ''}" data-val="${esc(o)}">${esc(o)}</button>`).join('')}</div></div>`;
+}
+function bindRcChips(id, key) {
+  const box = $('#' + id);
+  $$('.rc-chip', box).forEach(b => b.onclick = () => {
+    $$('.rc-chip', box).forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    state.rec[key] = b.dataset.val;
+  });
+}
+function rvSkeletonHtml() {
+  return `<div class="rv-block"><div class="rv-head"><b>${I.film(14)} 对应视频</b><span>正在匹配…</span></div>
+    <div class="rv-list">${[1, 2, 3].map(() => `<div class="rv-item"><div class="skel" style="width:96px;height:60px"></div>
+      <div class="rv-body"><div class="skel" style="height:13px;width:90%"></div><div class="skel" style="height:10px;width:55%;margin-top:8px"></div></div></div>`).join('')}</div></div>`;
+}
+function rvListHtml(videos, sourceTitle) {
+  if (!videos?.length) return `<div class="rv-block"><div class="rv-head"><b>${I.film(14)} 对应视频</b></div>
+    <div class="rv-empty">暂时没匹配到这支舞的视频，可点下方「去 B 站搜」直接查看。</div></div>`;
+  return `<div class="rv-block"><div class="rv-head"><b>${I.film(14)} 对应视频</b><span>${videos.length} 支 · 点开即看</span></div>
+    <div class="rv-list">${videos.map((v, i) => `
+      <div class="rv-item" data-v="${i}" style="animation-delay:${i * 45}ms">
+        ${v.pic ? `<img class="rv-thumb" src="${esc(v.pic)}" alt="" loading="lazy">
+          <span class="rv-play"><i>▶</i></span><span class="rv-dur">${esc(v.duration)}</span>` : `<div class="rv-thumb"></div>`}
+        <div class="rv-body"><div class="rv-title">${esc(v.title)}</div>
+          <div class="rv-meta"><span>${esc(v.author)}</span><span>${I.play(10)} ${esc(v.playText || '—')}</span></div>
+          <div class="rv-tags"><span>${esc(v.typename || '舞蹈')}</span>${/翻跳|镜面|教程|教学/.test(v.title) ? '<span>可跟练</span>' : ''}</div>
+        </div></div>`).join('')}</div>
+    <div class="rv-actions"><button class="btn btn-sm" id="rvSearch">${I.search(13)} 去 B 站搜更多</button>
+      <button class="btn btn-sm btn-primary" id="rvImport">${I.plus(13)} 导入「${esc((sourceTitle || '').slice(0, 10))}」练习</button></div>
+  </div>`;
+}
+function openVideoModal(v, rec) {
+  const box = document.createElement('div');
+  box.className = 'video-modal';
+  box.innerHTML = `<div class="vm-head"><span class="ico-slot">${I.play(18)}</span><b>${esc(v.title)}</b>
+      <button class="icon-btn sm" id="vmClose" style="color:#fff;background:rgba(255,255,255,.12);border:0">${I.close(16)}</button></div>
+    <div class="vm-frame"><iframe src="https://player.bilibili.com/player.html?bvid=${encodeURIComponent(v.bvid)}&high_quality=1&danmaku=0&autoplay=0"
+      allowfullscreen="true" scrolling="no" frameborder="0" referrerpolicy="no-referrer"></iframe></div>
+    <div class="vm-note">${esc(v.author || '')} · ${esc(v.duration || '')} · ${esc(v.playText || '')} 播放
+      ${rec?.title ? '<br>来自「' + esc(rec.title) + '」的推荐视频，看完后可把本地视频导入拆成八拍练习。' : ''}</div>
+    <div class="vm-actions"><button class="btn" id="vmBrowser">${I.next(14)} 浏览器打开</button>
+      <button class="btn btn-primary" id="vmImport">${I.plus(14)} 导入这支舞练习</button></div>`;
+  document.body.appendChild(box);
+  const close = () => { box.remove(); syncBack(); };
+  $('#vmClose', box).onclick = close;
+  $('#vmBrowser', box).onclick = () => { window.open(v.url || ('https://www.bilibili.com/video/' + v.bvid), '_blank'); };
+  $('#vmImport', box).onclick = () => {
+    close();
+    state.pendingRec = rec || { title: v.title };
+    if (overlay.classList.contains('show')) closeSheet();
+    doImport();
+  };
+  syncBack();
+  return close;
+}
+function bindRvBlock(videos, rec) {
+  const box = $('#rvResult');
+  if (!box) return;
+  box.innerHTML = rvListHtml(videos, rec?.title);
+  $$('.rv-item', box).forEach(el => el.onclick = () => openVideoModal(videos[Number(el.dataset.v)], rec));
+  $('#rvSearch') && ($('#rvSearch').onclick = () => {
+    window.open(window.api.biliSearchUrl(rec?.keyword || rec?.title || '舞蹈 翻跳'), '_blank');
+  });
+  $('#rvImport') && ($('#rvImport').onclick = () => { state.pendingRec = rec; closeSheet(); doImport(); });
+}
+function renderRecResult(r) {
+  const box = $('#rcResult');
+  const hasKey = !!window.api.getConfig().api_key;
+  const local = window.api.findLocalVideo(r.title);
+  box.innerHTML = `<div class="rc-card">
+    <div class="rc-kicker">${I.sparkle(14)} ${r.source === 'ai' ? 'AI 实时推荐 · 通义千问' : '本地曲库推荐'}</div>
+    ${r.degraded ? `<div class="rc-degraded">${I.warning(13)} ${esc(r.error || (hasKey ? 'AI 不可用，已切换本地推荐' : '未填写 API Key，使用本地曲库推荐'))}</div>` : ''}
+    <div class="rc-title">${esc(r.title)}</div>
+    <div class="rc-tags">${[r.style, r.level, r.bpm ? r.bpm + ' BPM' : '', r.duration].filter(x => x && x !== '不限').map(x => `<span>${esc(x)}</span>`).join('')}</div>
+    ${r.reason ? `<p class="rc-reason">${esc(r.reason)}</p>` : ''}
+    ${r.focus?.length ? `<div class="rc-focus"><b>${I.target(13)} 练习要点</b><ol>${r.focus.map(f => `<li>${esc(f)}</li>`).join('')}</ol></div>` : ''}
+    ${local ? `<div class="rc-local">${I.check(13)} 舞曲库里已有「${esc(local.title)}」，<button id="rcOpenLocal">直接进练习室</button></div>` : ''}
+    <div id="rvResult">${r.videos?.length ? '' : rvSkeletonHtml()}</div>
+    <div class="sheet-actions">
+      <button class="btn" id="rcAgain">${I.refresh(14)} 换一个</button>
+      <button class="btn" id="rcWish">${I.plus(14)} 加入想扒清单</button>
+      <button class="btn btn-primary" id="rcImport">${I.upload(14)} 导入这支舞</button>
+    </div>
+  </div>`;
+  if (r.videos?.length) bindRvBlock(r.videos, r);
+  else {
+    window.api.searchDanceVideos(r.keyword || r.title, { limit: 6 }).then(v => {
+      if ($('#rcResult')?.contains($('#rvResult'))) {
+        r.videos = v.videos;
+        bindRvBlock(v.videos, r);
+      }
+    }).catch(() => bindRvBlock([], r));
+  }
+  $('#rcAgain').onclick = () => runRecommend();
+  $('#rcWish').onclick = () => {
+    const res = window.api.addWish(r);
+    toast(res.added ? '已加入想扒清单，视频也一起收好了' : '这支舞已经在清单里了', 'ok');
+    $('#rcWish').innerHTML = I.check(14) + ' 已在清单';
+  };
+  $('#rcImport').onclick = () => { state.pendingRec = r; closeSheet(); doImport(); };
+  $('#rcOpenLocal') && ($('#rcOpenLocal').onclick = () => { closeSheet(); local.status === 'ready' ? openDetail(local.id) : doSplit(local.id); });
+}
+async function runRecommend() {
+  if (state.rec.busy) return;
+  state.rec.busy = true;
+  const btn = $('#rcGo'), st = $('#rcStatus');
+  if (btn) { btn.disabled = true; btn.innerHTML = '正在挑选…'; }
+  if (st) st.textContent = '正在挑一支适合今天的舞，并匹配可看的视频…';
+  try {
+    const r = await window.api.recommendDance({
+      mood: state.rec.mood, style: state.rec.style,
+      level: state.rec.level, duration: state.rec.duration
+    });
+    state.rec.result = r;
+    renderRecResult(r);
+    if (st) st.textContent = r.source === 'ai' ? 'AI 实时推荐 · 下方已附对应视频，点开就能看' : '本地曲库推荐 · 下方已附对应视频，点开就能看';
+  } catch (e) {
+    faultNotice('选曲没有完成', e.message || '未知错误', '已中断本次请求，舞曲与练习数据未受影响', '可以点「换一个」重试，或直接导入已有的视频', () => openRecommendSheet());
+  } finally {
+    state.rec.busy = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = I.sparkle(14) + ' 让 AI 推荐'; }
+  }
+}
+function openRecommendSheet() {
+  const rec = state.rec;
+  $('#searchDrawer').hidden = true;
+  openSheet(`<h3>${I.sparkle(18)} 不知道扒什么？AI 帮我选</h3>
+    <div class="sheet-sub">说说今天想跳什么感觉，不想填就直接点推荐，收一支适合今天的舞。</div>
+    <div class="set-row"><label>一句话说说（可选）</label>
+      <input id="rcMood" value="${esc(rec.mood)}" maxlength="80" placeholder="例如：想跳甜一点的、新手友好、适合续火花"></div>
+    ${rcChipGroup('rcStyle', '风格', ['不限', '甜妹', '酷飒', '治愈', '复古', '国风'], rec.style)}
+    ${rcChipGroup('rcLevel', '难度', ['不限', '新手', '进阶', '挑战'], rec.level)}
+    ${rcChipGroup('rcDur', '时长', ['不限', '30秒内', '1分钟左右'], rec.duration)}
+    <div class="set-hint rc-status" id="rcStatus">${window.api.getConfig().api_key ? '已填写 API Key，将调用 AI 实时推荐' : '未填 Key 也能用：走本地曲库推荐，可在「我的」填写 Key 开启 AI'}</div>
+    <div class="sheet-actions"><button class="btn" id="rcCancel">关闭</button>
+      <button class="btn btn-primary" id="rcGo">${I.sparkle(14)} 让 AI 推荐</button></div>
+    <div id="rcResult"></div>`);
+  bindRcChips('rcStyle', 'style');
+  bindRcChips('rcLevel', 'level');
+  bindRcChips('rcDur', 'duration');
+  $('#rcMood').oninput = e => { rec.mood = e.target.value; };
+  $('#rcCancel').onclick = closeSheet;
+  $('#rcGo').onclick = runRecommend;
+  if (rec.result) renderRecResult(rec.result);
+}
+
 // ---------- 舞曲库 ----------
 function greetText() {
   const h = new Date().getHours();
@@ -171,7 +402,6 @@ function posterGrad(id) {
 }
 async function renderLibrary() {
   state.videos = await window.api.listVideos();
-  const s = window.api.summary();
   const sp = window.api.spark();
   const allTags = window.api.allTags();
   if (!state.videos.length) {
@@ -183,16 +413,16 @@ async function renderLibrary() {
         <div class="hero-inner"><span class="hero-kicker">${I.sparkle(12)} 你的翻跳练习室</span>
           <div class="hero-title">从一支直拍开始</div>
           <div class="hero-sub">导入视频 → 自动拆成八拍动作卡 → 镜像慢放、逐拍跟练</div>
-          <button class="hero-go" id="emptyImport">${I.plus(14)} 导入第一段视频</button>
+          <div class="hero-foot"><button class="hero-go" id="emptyImport">${I.plus(14)} 导入视频</button>
+            <button class="hero-go ghost" id="emptyAiPick">${I.sparkle(14)} 不知道扒什么？AI 选曲</button></div>
         </div>
       </div>
       <div class="empty"><div class="empty-art">${I.music(38)}</div>
         <div class="empty-title">舞曲库还空着</div>
-        <div class="empty-sub">选一段爱豆的舞台直拍，拆拍后就能一拍一拍慢慢磨，不用反复拖进度条</div>
-        <button class="btn btn-primary" id="emptyImport2">${I.plus(16)} 导入视频</button>
+        <div class="empty-sub">选一段爱豆的舞台直拍，拆拍后就能一拍一拍慢慢磨；还没想好练哪支，也可以先让 AI 帮着挑</div>
       </div>`;
     $('#emptyImport').onclick = doImport;
-    $('#emptyImport2').onclick = doImport;
+    $('#emptyAiPick').onclick = openRecommendSheet;
     return;
   }
   const sessions = window.api.listSessions(null);
@@ -201,12 +431,14 @@ async function renderLibrary() {
   const fCover = featured.cover_path ? await coverUrl(featured.cover_path) : null;
   const fPct = featured.beat_count ? Math.round((featured.mastered_count || 0) / featured.beat_count * 100) : 0;
 
+  const wishlist = window.api.getWishlist();
   const filters = [
-    ['all', '全部'], ['ready', '已拆拍'], ['new', '待拆拍'], ['hard', '有难点']
+    ['all', '全部'], ['ready', '已拆拍'], ['new', '待拆拍'],
+    ['wish', `想扒清单${wishlist.length ? ' · ' + wishlist.length : ''}`]
   ];
   const chipsHtml = filters.map(([k, label]) =>
     `<button class="chip ${state.filter === k ? 'active' : ''}" data-filter="${k}">${label}</button>`).join('') +
-    allTags.map(t => `<button class="chip ${state.tag === t ? 'on' : ''}" data-tag="${esc(t)}"># ${esc(t)}</button>`).join('');
+    allTags.slice(0, 5).map(t => `<button class="chip ${state.tag === t ? 'on' : ''}" data-tag="${esc(t)}"># ${esc(t)}</button>`).join('');
 
   let list = state.videos.filter(v => {
     if (state.filter === 'ready' && v.status !== 'ready') return false;
@@ -242,10 +474,30 @@ async function renderLibrary() {
     </div>`;
   }).join('');
 
+  const wishHtml = wishlist.length ? `<div class="wish-list">${wishlist.map(w => `
+    <div class="wish-item" data-wish="${w.id}">
+      <div class="wish-top"><span class="wish-ico">${I.sparkle(16)}</span>
+        <div class="wish-body"><b>${esc(w.title)}</b>
+          <small>${esc([w.style, w.level, w.bpm ? w.bpm + ' BPM' : ''].filter(Boolean).join(' · ') || '待定')}</small>
+          ${w.reason ? `<p>${esc(w.reason)}</p>` : ''}
+          <div class="wish-key">${I.search(11)} ${esc(w.keyword || w.title)}</div></div></div>
+      <div class="wish-videos">
+        ${(w.videos || []).slice(0, 3).map((v, i) => `<button class="wish-vbtn" data-wish-v="${w.id}|${i}">▶ ${esc((v.title || '视频').slice(0, 14))}</button>`).join('')}
+        <button class="wish-vbtn" data-wish-search="${w.id}">${I.search(10)} 去 B 站搜</button>
+      </div>
+      <div class="wish-actions">
+        <button class="btn btn-sm btn-primary" data-wish-go="${w.id}">${I.plus(13)} 导入这支舞</button>
+        <button class="btn btn-sm" data-wish-del="${w.id}">${I.trash(13)} 移除</button></div>
+    </div>`).join('')}</div>` : `<div class="empty"><div class="empty-art">${I.sparkle(38)}</div>
+      <div class="empty-title">想扒清单还空着</div>
+      <div class="empty-sub">不知道练什么时，点「AI 选曲」，把推荐的曲子连同视频一起收进来</div>
+      <button class="btn btn-primary" id="wishAiPick">${I.sparkle(15)} 让 AI 推荐</button></div>`;
+
   content.innerHTML = `
     <div class="greet stagger"><div><div class="greet-title">${greetText()}</div>
       <div class="greet-sub">${sp.todayDone ? '今日火花已续上，跳得漂亮' : '今天跳一段，把火花续上'}</div></div>
-      <button class="streak-chip ${sp.todayDone ? 'lit' : ''}" id="goSpark">${I.flame(13)} ${sp.streak} 天<span class="spark-dot"></span></button></div>
+      <div class="greet-actions"><button class="pill-btn" id="goAiPick">${I.sparkle(13)} AI 选曲</button>
+        <button class="streak-chip ${sp.todayDone ? 'lit' : ''}" id="goSpark">${I.flame(13)} ${sp.streak} 天<span class="spark-dot"></span></button></div></div>
     <div class="hero-card stagger" id="heroCard" data-id="${featured.id}">
       ${fCover ? `<img class="hero-bg" src="${fCover}" alt="">` : ''}
       <div class="hero-noise"></div><div class="hero-scrim"></div>
@@ -260,22 +512,15 @@ async function renderLibrary() {
         </div>
       </div>
     </div>
-    <div class="stat-strip stagger">
-      <div class="stat-box"><div class="stat-val">${s.totalRounds}<em>遍</em></div><div class="stat-lbl">累计练习</div></div>
-      <button class="stat-box stat-link" id="statSpark"><div class="stat-val">${s.streak}<em>天</em></div><div class="stat-lbl">火花连练</div></button>
-      <div class="stat-box"><div class="stat-val">${s.masteredBeats}<em>/${s.totalBeats}</em></div><div class="stat-lbl">动作已掌握</div></div>
-    </div>
     <div class="section-head"><div class="section-title">${I.film(17)} 我的舞曲 <span class="panel-sub">${list.length} 支</span></div>
       <select id="sortSel" style="background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:5px 8px;font-size:11px;color:var(--ink-soft)">
         <option value="new" ${state.sort === 'new' ? 'selected' : ''}>最近导入</option>
         <option value="practice" ${state.sort === 'practice' ? 'selected' : ''}>练得最多</option>
-        <option value="beats" ${state.sort === 'beats' ? 'selected' : ''}>动作卡最多</option>
-        <option value="name" ${state.sort === 'name' ? 'selected' : ''}>按名称</option>
       </select></div>
     <div class="chip-row">${chipsHtml}</div>
-    ${list.length ? `<div class="poster-grid">${cards}</div>` : `<div class="empty"><div class="empty-art">${I.search(34)}</div>
+    ${state.filter === 'wish' ? wishHtml : (list.length ? `<div class="poster-grid">${cards}</div>` : `<div class="empty"><div class="empty-art">${I.search(34)}</div>
       <div class="empty-title">这个筛选下没有舞曲</div><div class="empty-sub">换个筛选条件，或者导入一支新舞曲</div>
-      <button class="btn btn-primary" id="clearFilter">显示全部</button></div>`}`;
+      <button class="btn btn-primary" id="clearFilter">显示全部</button></div>`)}`;
 
   // attach cover images
   $$('.poster', content).forEach(async p => {
@@ -287,7 +532,6 @@ async function renderLibrary() {
     p.insertBefore(img, p.firstChild);
   });
   $('#goSpark').onclick = () => switchView('spark');
-  $('#statSpark').onclick = () => switchView('spark');
   $('#heroGo').onclick = (e) => { e.stopPropagation(); featured.status === 'ready' ? openDetail(featured.id) : doSplit(featured.id); };
   $('#heroCard').onclick = (e) => { if (e.target.closest('#heroGo')) return; featured.status === 'ready' ? openDetail(featured.id) : doSplit(featured.id); };
   $('#sortSel').onchange = e => { state.sort = e.target.value; renderLibrary(); };
@@ -303,6 +547,27 @@ async function renderLibrary() {
     };
   });
   $$('[data-menu]', content).forEach(b => b.onclick = (e) => { e.stopPropagation(); showVideoMenu(Number(b.dataset.menu)); });
+  $('#goAiPick') && ($('#goAiPick').onclick = openRecommendSheet);
+  $('#wishAiPick') && ($('#wishAiPick').onclick = openRecommendSheet);
+  $$('[data-wish-del]', content).forEach(b => b.onclick = () => {
+    window.api.removeWish(b.dataset.wishDel); toast('已从想扒清单移除', 'ok'); renderLibrary();
+  });
+  $$('[data-wish-v]', content).forEach(b => b.onclick = () => {
+    const [id, idx] = b.dataset.wishV.split('|');
+    const w = wishlist.find(x => String(x.id) === String(id));
+    const v = w?.videos?.[Number(idx)];
+    if (v) openVideoModal(v, w);
+  });
+  $$('[data-wish-search]', content).forEach(b => b.onclick = () => {
+    const w = wishlist.find(x => String(x.id) === String(b.dataset.wishSearch));
+    if (w) window.open(window.api.biliSearchUrl(w.keyword || w.title), '_blank');
+  });
+  $$('[data-wish-go]', content).forEach(b => b.onclick = () => {
+    const w = wishlist.find(x => String(x.id) === String(b.dataset.wishGo));
+    state.pendingRec = w || null;
+    toast('选好「' + (w?.title || '这支舞') + '」的视频后导入，名称已预填', 'ok');
+    doImport();
+  });
 }
 
 function showVideoMenu(id) {
@@ -315,12 +580,14 @@ function showVideoMenu(id) {
       <button class="btn btn-block" id="mEdit">${I.edit(15)} 改名 / 标签 / 默认 BPM</button>
       <button class="btn btn-block" id="mCover">${I.image(15)} 更换封面</button>
       <button class="btn btn-block" id="mSplit">${I.sparkle(15)} 重新 AI 拆拍</button>
+      <button class="btn btn-block" id="mCompare">${I.compare(15)} 上传跟跳 · 对比纠错</button>
       <button class="btn btn-block btn-danger" id="mDel">${I.trash(15)} 删除这支舞曲</button>
     </div>`);
   $('#mOpen') && ($('#mOpen').onclick = () => { closeSheet(); openDetail(id); });
   $('#mEdit').onclick = () => showVideoEdit(id);
   $('#mCover').onclick = () => { closeSheet(); showCoverPicker(id); };
   $('#mSplit').onclick = () => { closeSheet(); doSplit(id); };
+  $('#mCompare').onclick = () => { closeSheet(); openCompareForVideo(id); };
   $('#mDel').onclick = () => {
     closeSheet();
     confirmSheet('删除舞曲', `「${v.title}」的动作卡和练习记录会一起删除，无法找回。`, '确认删除', async () => {
@@ -368,18 +635,20 @@ async function doImport() {
       setTimeout(() => { res(0); URL.revokeObjectURL(url); }, 3000);
     });
   } catch (e) {}
-  const defTitle = file.name.replace(/\.[^.]+$/, '').slice(0, 60);
+  const pre = state.pendingRec;
+  const defTitle = (pre?.title || file.name.replace(/\.[^.]+$/, '')).slice(0, 60);
   openSheet(`<h3>${I.upload(18)} 导入舞曲</h3>
     <div class="sheet-sub">${esc(file.name)} · ${(file.size / 1024 / 1024).toFixed(1)} MB · ${fmtDur(duration)}</div>
     <div class="set-row"><label>舞曲名称</label><input id="imTitle" value="${esc(defTitle)}" maxlength="60"></div>
-    <div class="set-row"><label>标签（可选）</label><input id="imTags" placeholder="例如：翻跳 直拍"></div>
-    <div class="set-row"><label>默认 BPM（可选）</label><input id="imBpm" type="number" min="50" max="220" placeholder="留空则按 120"></div>
+    <div class="set-row"><label>标签（可选）</label><input id="imTags" value="${esc(pre?.style || '')}" placeholder="例如：翻跳 直拍"></div>
+    <div class="set-row"><label>默认 BPM（可选）</label><input id="imBpm" type="number" min="50" max="220" value="${esc(pre?.bpm || '')}" placeholder="留空则按 120"></div>
     <div class="sheet-actions"><button class="btn" id="imCancel">取消</button><button class="btn btn-primary" id="imOk">${I.check(15)} 开始导入</button></div>`);
-  $('#imCancel').onclick = closeSheet;
+  $('#imCancel').onclick = () => { state.pendingRec = null; closeSheet(); };
   $('#imOk').onclick = async () => {
     const title = $('#imTitle').value.trim() || defTitle;
     const tags = $('#imTags').value.trim();
     const bpm = Number($('#imBpm').value) || null;
+    state.pendingRec = null;
     closeSheet();
     toast('正在保存视频并生成封面…');
     try {
@@ -629,6 +898,7 @@ async function renderDetail() {
       <div class="panel-h"><h3>${I.file(16)} 练习打卡与导出</h3></div>
       <div class="btn-row" style="margin-bottom:8px">
         <button class="btn btn-primary btn-sm" id="goRecord">${I.check(14)} 记一次练习</button>
+        <button class="btn btn-sm" id="goCompareStudio">${I.compare(14)} 上传跟跳对比纠错</button>
       </div>
       <div class="btn-row">
         <button class="btn btn-sm" id="exportList">${I.download(13)} 动作清单</button>
@@ -829,6 +1099,7 @@ function bindStudioEvents(v) {
     updateBeatUI(true); toast('已删除', 'ok');
   }, true);
   $('#goRecord').onclick = () => showRecordModal(v.id);
+  $('#goCompareStudio').onclick = () => openCompareForVideo(v.id);
   $('#exportList').onclick = async () => toast(await window.api.exportList(v.id), 'ok');
   $('#exportPdf').onclick = async () => toast(await window.api.exportReport(v.id, 'pdf'), 'ok');
   $('#exportPng').onclick = async () => {
@@ -1228,6 +1499,7 @@ function renderDataPanel() {
     };
   }
   view.rows = window.api.dataRows(view.table, 100);
+  setTimeout(draw, 0);
   return `<div id="dataBox"></div>`;
 }
 async function renderMe() {
@@ -1238,7 +1510,7 @@ async function renderMe() {
   const usedMb = st.usage ? (st.usage / 1024 / 1024).toFixed(1) : '—';
   const quotaMb = st.quota ? (st.quota / 1024 / 1024).toFixed(0) : '—';
   content.innerHTML = `
-    <div class="profile stagger"><div class="avatar">妞</div>
+    <div class="profile stagger"><div class="avatar" style="background-image:url('assets/avatar-girl.png');background-size:cover;background-position:center;color:transparent"></div>
       <div><h2>余妞妞</h2><p>数字经济 2501 · 已练 ${s.totalRounds} 遍 / 连练 ${s.streak} 天</p></div></div>
     <div class="panel stagger"><div class="panel-h"><h3>${I.palette(16)} 外观与练习偏好</h3></div>
       <div class="set-item"><div class="set-ico">${state.theme === 'light' ? I.sun(17) : I.moon(17)}</div>
@@ -1257,13 +1529,16 @@ async function renderMe() {
         <div class="set-body"><b>节拍器音量</b><small>调 0 可静音，只看 1–8 节拍灯</small></div>
         <input type="range" id="cfgVol" min="0" max="1" step="0.1" value="${esc(cfg.metro_volume ?? '0.7')}" style="width:96px;accent-color:var(--accent)"></div>
     </div>
-    <div class="panel"><div class="panel-h"><h3>${I.sparkle(16)} AI 动作描述</h3>
+    <div class="panel"><div class="panel-h"><h3>${I.sparkle(16)} AI 动作描述与纠错</h3>
       <span class="status-pill ${hasKey ? 'on' : 'off'}">${hasKey ? '真实 AI' : '演示模式'}</span></div>
-      <div class="set-row"><label>通义千问 API Key</label>
-        <input type="text" id="cfgKey" value="${esc(cfg.api_key || '')}" placeholder="sk-xxxxxxxx（留空用演示数据）">
-        <div class="set-hint">Key 只保存在手机本地。不填也能完整走通拆拍流程，动作要点可在练习室里自己改。</div></div>
+      <div class="set-row"><label>通义千问 API Key（阿里云百炼 · 华北2北京）</label>
+        <input type="password" id="cfgKey" value="${esc(cfg.api_key || '')}" placeholder="sk-xxxxxxxx（留空用本地演示）">
+        <div class="set-hint">已内置通义千问 Key，装好即可用；Key 只保存在手机本地，可随时清空或换成自己的。不填也能走本地拆拍与基础对比。</div></div>
       <div class=" btn-row"><button class="btn btn-primary btn-sm" id="saveCfg">${I.save(14)} 保存 Key</button>
-        <button class="btn btn-sm" id="clearKey">清空</button></div></div>
+        <button class="btn btn-sm" id="testKey">测试连接</button>
+        <button class="btn btn-sm" id="toggleKey">显示</button>
+        <button class="btn btn-sm" id="clearKey">清空</button></div>
+      <div class="set-hint" id="keyTestStatus" style="margin-top:8px">${hasKey ? '已就绪，可点「测试连接」验证 Key 与网络。' : '填入 Key 后点「测试连接」确认是否可用。'}</div></div>
     <div class="panel"><div class="panel-h"><h3>${I.target(16)} 每周目标与提醒</h3></div>
       <div class="set-row"><label>每周练习目标（遍）</label><input type="number" id="cfgGoal" min="0" max="999" value="${esc(cfg.weekly_goal || '12')}"></div>
       <div class="set-item"><div class="set-ico">${I.bell(17)}</div>
@@ -1272,16 +1547,17 @@ async function renderMe() {
       <div class="remind-row" style="margin-top:10px"><input type="time" id="cfgRemindTime" value="${esc(cfg.remind_time || '20:00')}">
         <button class="btn btn-sm" id="testNotify">${I.bell(13)} 测试通知</button>
         <button class="btn btn-primary btn-sm" id="saveGoal" style="margin-left:auto">保存</button></div></div>
-    <div class="panel"><div class="panel-h"><h3>${I.folder(16)} 数据中心</h3>
-      <span class="panel-sub">已用 ${usedMb} MB / ${quotaMb} MB</span></div>
-      ${renderDataPanel()}</div>
-    <div class="panel"><div class="panel-h"><h3>${I.shield(16)} 容错演示</h3>
-      <span class="panel-sub">异常场景自检</span></div>
+    <div class="panel"><div class="panel-h"><h3>${I.folder(16)} 工具与数据</h3>
+      <span class="panel-sub">${esc(window.api.version())}</span></div>
+      <div class="set-item"><div class="set-ico">${I.compare(17)}</div>
+        <div class="set-body"><b>跟跳对比纠错</b><small>${window.api.listSelfVideos().length} 条记录 · 并排播放 + AI 纠错</small></div>
+        <button class="btn btn-sm btn-primary" id="goCompareMe">进入</button></div>
       <div class="set-item"><div class="set-ico">${I.shield(17)}</div>
-        <div class="set-body"><b>一键验证 9 类异常</b><small>输入、文件、存储、网络、数据、边界与打卡状态，演示前后自动比对数据完整性</small></div>
-        <button class="btn btn-sm btn-primary" id="goFault">进入</button></div></div>
-    <div class="panel"><div class="panel-h"><h3>${I.wave(16)} 关于八拍镜</h3></div>
-      <div class="set-hint">手机版 ${esc(window.api.version())} · 把爱豆的舞台直拍拆成八拍动作卡，镜像慢放、逐拍循环、跟拍打卡，都在手机本地完成。</div></div>`;
+        <div class="set-body"><b>容错演示</b><small>一键验证 11 类异常与数据完整性</small></div>
+        <button class="btn btn-sm" id="goFault">进入</button></div>
+      <div class="set-item"><div class="set-ico">${I.folder(17)}</div>
+        <div class="set-body"><b>数据库与备份</b><small>已用 ${usedMb} MB · 查看表、备份 / 恢复、导出 CSV</small></div>
+        <button class="btn btn-sm" id="goData">打开</button></div></div>`;
   $('#thDark').onclick = () => { applyTheme('dark'); window.api.setConfig({ theme: 'dark' }); renderMe(); };
   $('#thLight').onclick = () => { applyTheme('light'); window.api.setConfig({ theme: 'light' }); renderMe(); };
   $('#swMirror').onclick = () => {
@@ -1292,10 +1568,27 @@ async function renderMe() {
   $('#cfgSpeed').onchange = e => { state.speed = Number(e.target.value); window.api.setConfig({ default_speed: String(state.speed) }); };
   $('#cfgVol').onchange = e => window.api.setConfig({ metro_volume: e.target.value });
   $('#saveCfg').onclick = () => { window.api.setConfig({ api_key: $('#cfgKey').value.trim() }); toast('设置已保存', 'ok'); renderMe(); };
+  $('#toggleKey').onclick = () => { const el = $('#cfgKey'); const show = el.type === 'password'; el.type = show ? 'text' : 'password'; $('#toggleKey').textContent = show ? '隐藏' : '显示'; };
+  $('#testKey').onclick = async () => {
+    const key = $('#cfgKey').value.trim();
+    const st = $('#keyTestStatus');
+    window.api.setConfig({ api_key: key });
+    st.textContent = '正在连接阿里云百炼…';
+    const r = await window.api.testApiKey(key);
+    st.textContent = (r.ok ? '✓ ' : '✕ ') + r.message;
+    st.style.color = r.ok ? 'var(--ok)' : 'var(--danger)';
+    toast(r.message, r.ok ? 'ok' : 'err');
+  };
   $('#clearKey').onclick = () => { window.api.setConfig({ api_key: '' }); toast('已清空 Key', 'ok'); renderMe(); };
   let remindOn = cfg.remind_enabled === '1';
   $('#swRemind').onclick = () => { remindOn = !remindOn; $('#swRemind').classList.toggle('on', remindOn); };
   $('#goFault').onclick = () => switchView('fault');
+  $('#goCompareMe').onclick = () => switchView('compare');
+  $('#goData').onclick = () => {
+    openSheet(`<h3>${I.folder(18)} 数据库与备份</h3><div class="sheet-sub">所有数据仅保存在手机本地，可随时备份或导出。</div>
+      ${renderDataPanel()}<div class="sheet-actions"><button class="btn" id="dbClose">关闭</button></div>`);
+    $('#dbClose').onclick = closeSheet;
+  };
   $('#testNotify').onclick = async () => toast(await window.api.notifyTest() ? '通知已发出' : '当前环境不支持系统通知', 'ok');
   $('#saveGoal').onclick = () => {
     window.api.setConfig({ weekly_goal: Number($('#cfgGoal').value) || 0,
@@ -1304,9 +1597,265 @@ async function renderMe() {
   };
 }
 
+// ---------- 跟跳对比纠错 ----------
+function openCompareForVideo(videoId) {
+  state.cmp.videoId = Number(videoId) || state.cmp.videoId || state.current?.id || null;
+  state.cmp.selfId = null;
+  state.cmp.frameIdx = 0;
+  switchView('compare');
+}
+async function openSelfUploadSheet() {
+  const vids = await window.api.listVideos();
+  if (!vids.length) {
+    faultNotice('还没有原版舞曲', '对比纠错需要先有一段原版舞曲作为参照，当前舞曲库为空。',
+      '已暂停上传，没有写入任何数据。', '先导入一段原版视频，再回来上传你的跟跳视频。',
+      () => switchView('library'));
+    return;
+  }
+  const chosen = vids.find(v => v.id === state.cmp.videoId) || vids[0];
+  state.cmp.videoId = chosen.id;
+  openSheet(`<h3>${I.upload(18)} 上传我的跟跳视频</h3>
+    <div class="sheet-sub">选一段你跟着原版跳的视频，系统会按段落抽帧并排对照，给出纠错建议。视频只保存在手机本地。</div>
+    <div class="set-row"><label>对照的原版舞曲</label>
+      <select id="upRef" style="background:var(--surface-2);border:1px solid var(--line-strong);border-radius:9px;padding:9px 10px;font-size:12.5px;color:var(--ink)">
+        ${vids.map(v => `<option value="${v.id}" ${v.id === chosen.id ? 'selected' : ''}>${esc(v.title)}</option>`).join('')}
+      </select></div>
+    <div class="cmp-tips">· 建议正面、固定机位拍摄，画面尽量与原版同向<br>· MP4（H.264）最稳定，单个不超过 250MB<br>· 不填 AI Key 也能生成本地基础对比，填 Key 可启用 AI 逐帧纠错</div>
+    <div class="sheet-actions"><button class="btn" id="upCancel">取消</button>
+      <button class="btn btn-primary" id="upPick">${I.upload(15)} 选择跟跳视频</button></div>`);
+  $('#upCancel').onclick = closeSheet;
+  $('#upRef').onchange = e => { state.cmp.videoId = Number(e.target.value); };
+  $('#upPick').onclick = async () => {
+    const refId = Number($('#upRef').value) || state.cmp.videoId;
+    closeSheet();
+    const file = await window.api.pickSelfVideo();
+    if (!file) { toast('已取消选择，可以随时重新上传'); return; }
+    await doUploadSelf(refId, file);
+  };
+}
+async function doUploadSelf(refId, file) {
+  const ref = await window.api.getVideo(refId);
+  openSheet(`<div class="cmp-progress"><div class="cmp-spin">${I.compare(30)}</div>
+    <h3>正在生成对比…</h3><div class="sheet-sub">${esc(ref?.title || '原版')} × ${esc(file.name)}<br>保存视频、按段落抽帧、计算基础差异</div></div>`);
+  try {
+    const r = await window.api.uploadSelfVideo(refId, file);
+    closeSheet();
+    state.cmp.videoId = refId;
+    state.cmp.selfId = r.row.id;
+    state.cmp.frameIdx = 0;
+    toast('上传完成，已生成基础纠错', 'ok');
+    await renderCompare({ selfId: r.row.id, videoId: refId });
+  } catch (e) {
+    closeSheet();
+    const msg = e.message || String(e);
+    const quota = /存储空间不足|quota/i.test(msg);
+    faultNotice('跟跳视频上传失败', msg,
+      '已回滚数据库记录与视频文件，没有留下打不开的半成品。',
+      quota ? '清理手机存储空间，或换一段更短的 MP4(H.264) 视频再试。'
+            : '换一段可正常播放的 MP4(H.264) 视频，或确认原版舞曲仍存在后重试。',
+      () => { state.cmp.videoId = refId; openSelfUploadSheet(); });
+  }
+}
+function bindComparePlayers(cur, refDur) {
+  const a = $('#cmpRefVideo'), b = $('#cmpSelfVideo');
+  if (!a || !b) return;
+  const ratio = (cur.duration > 0 && refDur > 0) ? cur.duration / refDur : 1;
+  a.playbackRate = state.cmp.speed; b.playbackRate = state.cmp.speed;
+  const sync = () => {
+    const t = a.currentTime || 0;
+    const target = Math.max(0, Math.min((b.duration || cur.duration || 0) - 0.05, t * ratio + state.cmp.offset));
+    if (Math.abs((b.currentTime || 0) - target) > 0.28) { try { b.currentTime = target; } catch (e) {} }
+    if ($('#cmpProgressFill')) $('#cmpProgressFill').style.width = Math.min(100, t / (a.duration || refDur || 1) * 100) + '%';
+    if ($('#cmpCurTime')) $('#cmpCurTime').textContent = `${fmtDur(t)} / ${fmtDur(a.duration || refDur)}`;
+  };
+  a.addEventListener('timeupdate', sync);
+  $('#cmpPlay').onclick = async () => {
+    if (a.paused) {
+      sync();
+      try { await a.play(); await b.play(); }
+      catch (e) { toast('播放失败，请再点一次同步播放', 'err'); }
+    } else { a.pause(); b.pause(); }
+  };
+  a.addEventListener('play', () => { $('#cmpPlay').innerHTML = I.pause(16) + ' 暂停同步'; });
+  a.addEventListener('pause', () => { $('#cmpPlay').innerHTML = I.play(16) + ' 同步播放'; });
+  $('#cmpSeek').onclick = e => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const p = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const d = a.duration || refDur || 1;
+    a.currentTime = p * d;
+    b.currentTime = Math.max(0, Math.min((b.duration || cur.duration || 0) - 0.05, a.currentTime * ratio + state.cmp.offset));
+    sync();
+  };
+  $('#cmpSpeed').onchange = e => {
+    state.cmp.speed = Number(e.target.value) || 1;
+    a.playbackRate = state.cmp.speed; b.playbackRate = state.cmp.speed;
+  };
+  $('#cmpMirror').onclick = () => {
+    state.cmp.mirror = !state.cmp.mirror;
+    $('#cmpDuo').classList.toggle('mirror', state.cmp.mirror);
+    $('#cmpMirror').classList.toggle('on', state.cmp.mirror);
+  };
+  $('#cmpOffset').onchange = e => { state.cmp.offset = Number(e.target.value) || 0; sync(); };
+}
+async function renderCompare(opts = {}) {
+  const vids = await window.api.listVideos();
+  const selfs = await window.api.listSelfVideos();
+  if (opts.videoId) state.cmp.videoId = Number(opts.videoId);
+  if (!state.cmp.videoId && vids.length) state.cmp.videoId = vids[0].id;
+  if (opts.selfId) state.cmp.selfId = Number(opts.selfId);
+  let cur = selfs.find(s => s.id === state.cmp.selfId) || null;
+  if (!cur && state.cmp.videoId) cur = selfs.find(s => s.video_id === state.cmp.videoId) || null;
+  if (!cur) cur = selfs[0] || null;
+  state.cmp.selfId = cur?.id || null;
+  if (cur && opts.videoId === undefined) state.cmp.videoId = cur.video_id;
+
+  let refUrl = null, selfUrl = null, frames = [], issues = [];
+  const ref = vids.find(v => v.id === cur?.video_id) || vids.find(v => v.id === state.cmp.videoId) || null;
+  if (cur) {
+    try { refUrl = await videoUrl(cur.video_id); } catch (e) {}
+    try { selfUrl = await window.api.selfVideoUrl(cur.id); } catch (e) {}
+    try { frames = JSON.parse(cur.frames_json || '[]'); } catch (e) {}
+    try { issues = JSON.parse(cur.issues || '[]'); } catch (e) {}
+    for (const f of frames) {
+      f.refImg = await window.api.compareFrameImage(f.ref);
+      f.selfImg = await window.api.compareFrameImage(f.self);
+    }
+  }
+  state.cmp.frameIdx = Math.max(0, Math.min(frames.length - 1, state.cmp.frameIdx));
+  const score = cur?.score || 0;
+  const scoreCls = score >= 80 ? 'good' : score >= 60 ? 'mid' : 'low';
+  const aiOn = (window.api.getConfig().api_key || '').trim().length > 10;
+
+  content.innerHTML = `
+    <div class="cmp-hero stagger"><div class="cmp-hero-ico">${I.compare(28)}</div>
+      <div><div class="cmp-hero-title">上传我的视频，对比纠错</div>
+        <div class="cmp-hero-sub">把你的跟跳视频和原版并排放在一起：同步慢放、逐帧对照、按问题给改法，练得更准。</div></div>
+      <button class="btn btn-primary cmp-upload" id="cmpUpload">${I.upload(15)} 上传跟跳视频</button>
+    </div>
+
+    ${cur ? `
+    <div class="panel cmp-panel">
+      <div class="panel-h"><h3>${I.film(16)} 并排同步对照</h3>
+        <span class="panel-sub">${esc(ref?.title || cur.ref_title || '原版')}</span></div>
+      <div class="cmp-duo ${state.cmp.mirror ? 'mirror' : ''}" id="cmpDuo">
+        <div class="cmp-half"><div class="cmp-label">原版参考</div>
+          ${refUrl ? `<video id="cmpRefVideo" playsinline webkit-playsinline muted preload="auto"></video>` : '<div class="cmp-miss">原版视频已丢失</div>'}</div>
+        <div class="cmp-half"><div class="cmp-label">我的跟跳</div>
+          ${selfUrl ? `<video id="cmpSelfVideo" playsinline webkit-playsinline muted preload="auto"></video>` : '<div class="cmp-miss">跟跳视频已丢失</div>'}</div>
+      </div>
+      <div class="cmp-controls">
+        <button class="btn btn-primary btn-sm" id="cmpPlay">${I.play(16)} 同步播放</button>
+        <div class="cmp-seek" id="cmpSeek"><div class="cmp-seek-fill" id="cmpProgressFill"></div></div>
+        <span class="cmp-time" id="cmpCurTime">0:00 / ${fmtDur(ref?.duration)}</span>
+      </div>
+      <div class="cmp-tools">
+        <button class="tool-chip ${state.cmp.mirror ? 'on' : ''}" id="cmpMirror">${I.flip(14)} 统一镜像</button>
+        <select class="cmp-sel" id="cmpSpeed">${[0.5, 0.75, 1, 1.25].map(v => `<option value="${v}" ${state.cmp.speed === v ? 'selected' : ''}>${v}×</option>`).join('')}</select>
+        <select class="cmp-sel" id="cmpOffset" title="跟跳视频相对原版的起止微调">
+          ${[-0.5, -0.25, 0, 0.25, 0.5].map(v => `<option value="${v}" ${state.cmp.offset === v ? 'selected' : ''}>${v > 0 ? '+' : ''}${v}s</option>`).join('')}
+        </select>
+      </div>
+      <div class="set-hint">拖动进度条可同时定位两段视频；若起跳早晚不同，用右侧 ±0.5s 微调对齐。</div>
+    </div>
+
+    ${frames.length ? `
+    <div class="panel cmp-panel">
+      <div class="panel-h"><h3>${I.grid(16)} 逐帧对照</h3>
+        <span class="panel-sub" id="cmpFrameTime">原版 ${fmtDur(frames[0].ref_t)} · 跟跳 ${fmtDur(frames[0].self_t)}</span></div>
+      <div class="cmp-big"><div class="cmp-half"><div class="cmp-label">原版</div>
+          <img id="cmpFrameRef" ${frames[state.cmp.frameIdx].refImg ? `src="data:image/jpeg;base64,${frames[state.cmp.frameIdx].refImg}"` : ''} alt=""></div>
+        <div class="cmp-half"><div class="cmp-label">跟跳</div>
+          <img id="cmpFrameSelf" ${frames[state.cmp.frameIdx].selfImg ? `src="data:image/jpeg;base64,${frames[state.cmp.frameIdx].selfImg}"` : ''} alt=""></div></div>
+      <div class="cmp-thumbs">${frames.map((f, i) => `
+        <button class="cmp-thumb ${i === state.cmp.frameIdx ? 'active' : ''}" data-i="${i}">
+          ${f.refImg ? `<img src="data:image/jpeg;base64,${f.refImg}" alt="">` : ''}<span>${i + 1}</span></button>`).join('')}</div>
+    </div>` : ''}
+
+    <div class="panel cmp-panel">
+      <div class="panel-h"><h3>${I.sparkle(16)} 纠错建议</h3>
+        <span class="status-pill ${cur.source === 'ai' ? 'on' : 'off'}">${cur.source === 'ai' ? 'AI 逐帧纠错' : '本地基础对比'}</span></div>
+      <div class="cmp-score ${scoreCls}"><b>${score}</b><span>分</span>
+        <div class="cmp-score-txt">${esc(cur.summary || '暂无分析')}</div></div>
+      ${issues.length ? `<div class="cmp-issues">${issues.map((x, i) => `
+        <div class="cmp-issue"><div class="cmp-issue-i">${i + 1}</div>
+          <div class="cmp-issue-body"><b>${esc(x.part || '动作')}</b>
+            <p>${esc(x.detail || '')}</p>
+            <div class="cmp-fix">${I.check(13)} ${esc(x.fix || '')}</div></div></div>`).join('')}</div>` : ''}
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn btn-primary btn-sm" id="cmpAi">${I.sparkle(14)} ${aiOn ? 'AI 深度纠错' : '生成 AI 深度纠错'}</button>
+        <button class="btn btn-sm" id="cmpRecord">${I.check(14)} 记一次练习</button>
+        <button class="btn btn-sm btn-danger" id="cmpDel">${I.trash(14)} 删除</button>
+      </div>
+      <div class="set-hint">${aiOn ? '已在「我的」配置 API Key，点「AI 深度纠错」可让视觉模型逐帧分析并给出具体改法。' : '未填 API Key 时按段落时长与画面差异给出基础建议；在「我的」填通义千问 Key 后可启用 AI 逐帧纠错。'}</div>
+    </div>` : `
+    <div class="cmp-empty"><div class="empty-art">${I.compare(36)}</div>
+      <div class="empty-title">还没有跟跳对比</div>
+      <div class="empty-sub">上传一段你跟跳的视频，和原版并排看，哪里抢拍、哪里幅度不够一眼就清楚</div>
+      <button class="btn btn-primary" id="cmpUpload2">${I.upload(16)} 上传第一段跟跳视频</button></div>`}
+
+    ${selfs.length ? `<div class="panel cmp-panel"><div class="panel-h"><h3>${I.clock(16)} 对比记录</h3>
+        <span class="panel-sub">${selfs.length} 条</span></div>
+      <div class="cmp-history">${selfs.map(s => `
+        <button class="cmp-hist ${s.id === cur?.id ? 'active' : ''}" data-id="${s.id}">
+          <div class="cmp-hist-score">${s.score || '—'}</div>
+          <div class="cmp-hist-body"><b>${esc(s.ref_title || '原版')}</b>
+            <small>${fmtTime(s.created_at)} · ${fmtDur(s.duration)} · ${s.source === 'ai' ? 'AI 纠错' : '本地对比'}</small></div>
+          ${I.next(15)}</button>`).join('')}</div></div>` : ''}`;
+
+  $('#cmpUpload').onclick = openSelfUploadSheet;
+  $('#cmpUpload2') && ($('#cmpUpload2').onclick = openSelfUploadSheet);
+  if (cur) {
+    if (refUrl && selfUrl) {
+      $('#cmpRefVideo').src = refUrl; $('#cmpSelfVideo').src = selfUrl;
+      $('#cmpRefVideo').load(); $('#cmpSelfVideo').load();
+      bindComparePlayers(cur, ref?.duration || 0);
+    }
+    if (frames.length) {
+      const showFrame = idx => {
+        state.cmp.frameIdx = idx;
+        const f = frames[idx];
+        if (!f) return;
+        const ir = $('#cmpFrameRef'), is = $('#cmpFrameSelf');
+        if (ir && f.refImg) ir.src = 'data:image/jpeg;base64,' + f.refImg;
+        if (is && f.selfImg) is.src = 'data:image/jpeg;base64,' + f.selfImg;
+        if ($('#cmpFrameTime')) $('#cmpFrameTime').textContent = `原版 ${fmtDur(f.ref_t)} · 跟跳 ${fmtDur(f.self_t)}`;
+        $$('.cmp-thumb').forEach((el, i) => el.classList.toggle('active', i === idx));
+      };
+      $$('.cmp-thumb').forEach(b => b.onclick = () => showFrame(Number(b.dataset.i)));
+    }
+    $('#cmpAi').onclick = async () => {
+      if (state.cmp.busy) return;
+      state.cmp.busy = true;
+      const btn = $('#cmpAi');
+      btn.disabled = true; btn.textContent = '正在逐帧分析…';
+      try {
+        const r = await window.api.compareSelfVideo(cur.id, { localOnly: false });
+        toast(r.degraded ? (r.error || 'AI 不可用，已降级为本地基础对比') : 'AI 纠错分析已完成', r.degraded ? '' : 'ok');
+        await renderCompare({ selfId: cur.id, videoId: cur.video_id });
+      } catch (e) {
+        faultNotice('纠错分析失败', e.message || String(e),
+          '原对比记录与视频均保留，已有建议未被覆盖。',
+          '检查网络与 API Key，或稍后重新点「AI 深度纠错」。',
+          () => renderCompare({ selfId: cur.id, videoId: cur.video_id }));
+      } finally { state.cmp.busy = false; }
+    };
+    $('#cmpRecord').onclick = () => showRecordModal(cur.video_id);
+    $('#cmpDel').onclick = () => confirmSheet('删除这条对比', '跟跳视频和纠错建议会一起删除，原版舞曲不受影响。', '确认删除', async () => {
+      await window.api.deleteSelfVideo(cur.id);
+      state.cmp.selfId = null;
+      toast('对比记录已删除', 'ok');
+      await renderCompare({ videoId: cur.video_id });
+    }, true);
+  }
+  $$('.cmp-hist').forEach(b => b.onclick = () => {
+    const s = selfs.find(x => x.id === Number(b.dataset.id));
+    if (s) renderCompare({ selfId: s.id, videoId: s.video_id });
+  });
+}
+
 // ---------- 容错演示 ----------
 function faultResultHtml(r) {
-  const snap = ['videos', 'beats', 'sessions', 'config']
+  const snap = Object.keys(r.before)
     .map(t => `${t} ${r.before[t].rows}→${r.after[t].rows}`).join(' · ');
   return `<div class="ft-badges">
       <span class="ft-badge ${r.ok ? 'ok' : 'bad'}">${r.ok ? I.check(12) + ' 已按预期处理' : I.warning(12) + ' 未通过'}</span>
@@ -1362,14 +1911,14 @@ async function runAllFaultCases() {
   updateFaultSummary();
   const cases = window.api.faultDemoCases();
   const allOk = cases.every(c => state.faultResults[c.key]?.ok && state.faultResults[c.key]?.intact);
-  toast(allOk ? '9 类异常全部按预期处理，数据完好' : '部分场景未通过，请查看结果卡', allOk ? 'ok' : 'err');
+  toast(allOk ? `${cases.length} 类异常全部按预期处理，数据完好` : '部分场景未通过，请查看结果卡', allOk ? 'ok' : 'err');
 }
 async function renderFault() {
   const cases = window.api.faultDemoCases();
   content.innerHTML = `
     <div class="ft-hero stagger"><div class="ft-hero-ico">${I.shield(30)}</div>
       <div class="ft-hero-title">容错演示 · 异常场景自检</div>
-      <div class="ft-hero-sub">下面每一项都会真实触发异常，走生产代码的校验、捕获、回滚或降级分支，并在运行前后比对四张业务表的数据快照。演示不会改动你的舞曲和练习记录。</div>
+      <div class="ft-hero-sub">下面每一项都会真实触发异常，走生产代码的校验、捕获、回滚或降级分支，并在运行前后比对五张业务表的数据快照。演示不会改动你的舞曲和练习记录。</div>
       <button class="btn btn-primary" id="faultRunAll">${I.play(15)} 一键运行全部场景</button>
       <div class="ft-summary" id="ftSummary"></div>
     </div>
@@ -1396,6 +1945,7 @@ function checkDailyReminder() {
 
 window.apiReady.then(() => {
   initChrome();
+  document.addEventListener('pointerdown', addRipple, { passive: true });
   $$('.dock-item').forEach(b => b.onclick = async () => {
     if (b.dataset.view === 'detail' && !state.current) {
       const vids = await window.api.listVideos();
@@ -1412,6 +1962,7 @@ window.apiReady.then(() => {
     syncBack();
   };
   $('#btnSearchClose').onclick = () => { $('#searchDrawer').hidden = true; $('#globalSearch').value = ''; syncBack(); };
+  $('#btnAiPick').onclick = openRecommendSheet;
   $('#globalSearch').oninput = e => {
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => runSearch(e.target.value), 180);
@@ -1422,6 +1973,8 @@ window.apiReady.then(() => {
   setInterval(checkDailyReminder, 60000);
   // 供原生返回键调用
   window.appBack = () => {
+    const vm = $('.video-modal');
+    if (vm) { vm.remove(); syncBack(); return true; }
     if (overlay.classList.contains('show')) { closeSheet(); return true; }
     if (!$('#searchDrawer').hidden) { $('#searchDrawer').hidden = true; syncBack(); return true; }
     if (state.view === 'detail') { switchView('library'); return true; }
